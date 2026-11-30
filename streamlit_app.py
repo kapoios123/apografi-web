@@ -17,6 +17,7 @@ import io
 import json
 import datetime
 import re
+import html as _html
 
 import pandas as pd
 import streamlit as st
@@ -471,7 +472,7 @@ def save_bin_corrections(warehouse, location, code, name, edits: list) -> list:
             raise RuntimeError(
                 f"Το bin '{e['bin']}' άλλαξε στο μεταξύ (ήταν {fmt_num(e['loaded_total'])}, "
                 f"τώρα {fmt_num(cur)}) — μάλλον το μέτρησε κάποιος από την εφαρμογή. "
-                "Πάτα «🔄 Ξαναφόρτωσε» και ξαναδές το.")
+                "Πάτα «Ξαναφόρτωσε» και ξαναδές το.")
 
     done = []
     for e in edits:
@@ -497,7 +498,7 @@ def save_bin_corrections(warehouse, location, code, name, edits: list) -> list:
                     c = float(cur or 0)
                     if abs(c - base) > 1e-9:      # κάποιος άλλος έγραψε στο μεταξύ -> ΚΑΜΙΑ αλλαγή
                         raise _BinChanged(f"Το bin '{b}' άλλαξε στο μεταξύ (ήταν {fmt_num(base)}, "
-                                          f"τώρα {fmt_num(c)}). Πάτα «🔄 Ξαναφόρτωσε».")
+                                          f"τώρα {fmt_num(c)}). Πάτα «Ξαναφόρτωσε».")
                     return c + q
                 try:
                     bref.child("συνολική_μέτρηση").transaction(_tx)
@@ -883,6 +884,35 @@ def _color_retalia(ws):
                 c.fill = row_fill
 
 
+GREY = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
+VIEW_XL_FILLS = {"missing": RED, "new": GREEN, "found": BLUE, "excl": GREY}
+
+
+def _view_excel(df: pd.DataFrame, kinds: list) -> bytes:
+    """Excel «με όσα βλέπεις» (κιβώτια): ίδια χρώματα με το επίσημο export
+    (κόκκινο = δεν βρέθηκε, πράσινο = εκτός λίστας, μπλε = βρέθηκε, γκρι = δεν μετράμε).
+    Μόνο για το αρχείο που κατεβαίνει — καμία εγγραφή στη βάση."""
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Κιβώτια", index=False)
+    buf.seek(0)
+    wb = load_workbook(buf)
+    ws = wb.active
+    _style_headers(ws)
+    ws.freeze_panes = "A2"
+    for row, kind in zip(ws.iter_rows(min_row=2), kinds):
+        fill = VIEW_XL_FILLS.get(kind)
+        if fill:
+            for c in row:
+                c.fill = fill
+    for col in ws.columns:                       # πλάτος στηλών ανάλογα με το περιεχόμενο
+        width = max(len(str(c.value or "")) for c in col)
+        ws.column_dimensions[col[0].column_letter].width = min(60, max(9, width + 2))
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
 def _single_sheet(df: pd.DataFrame, sheet_name: str, color_fn=None) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -1072,104 +1102,140 @@ def export_retalia(warehouse: str) -> bytes:
 # UI
 # ============================================================
 def login_view():
-    st.title("📦 Απογραφή — Είσοδος")
-    upwd_secret = user_password()
-    if upwd_secret:
-        upwd = st.text_input("Κωδικός User", type="password")
-        if st.button("Είσοδος ως USER", use_container_width=True):
-            # Ο κωδικός admin ανοίγει κι αυτός την είσοδο USER.
-            if upwd and (upwd == upwd_secret or upwd == admin_password()):
-                st.session_state.role = "USER"
-                st.rerun()
+    _l, mid, _r = st.columns([1, 1.15, 1])
+    with mid:
+        st.markdown('<div class="apg-login-head"><div class="apg-brand">Απογραφή αποθήκης</div>'
+                    '<div class="apg-sub">Σύνδεση στη διαχείριση</div></div>', unsafe_allow_html=True)
+        with st.container(border=True):
+            upwd_secret = user_password()
+            if upwd_secret:
+                upwd = st.text_input("Κωδικός χρήστη", type="password")
+                if st.button("Είσοδος ως USER", type="primary", use_container_width=True):
+                    # Ο κωδικός admin ανοίγει κι αυτός την είσοδο USER.
+                    if upwd and (upwd == upwd_secret or upwd == admin_password()):
+                        st.session_state.role = "USER"
+                        st.rerun()
+                    else:
+                        st.error("Λανθασμένος κωδικός.")
             else:
-                st.error("Λανθασμένος κωδικός.")
-    else:
-        if st.button("Είσοδος ως USER", use_container_width=True):
-            st.session_state.role = "USER"
-            st.rerun()
-    st.divider()
-    pwd = st.text_input("Κωδικός Admin", type="password")
-    if st.button("Είσοδος ως ADMIN", use_container_width=True):
-        if admin_password() and pwd == admin_password():
-            st.session_state.role = "ADMIN"
-            st.rerun()
-        else:
-            st.error("Λανθασμένος κωδικός.")
+                if st.button("Είσοδος ως USER", type="primary", use_container_width=True):
+                    st.session_state.role = "USER"
+                    st.rerun()
+        with st.container(border=True):
+            pwd = st.text_input("Κωδικός διαχειριστή", type="password")
+            if st.button("Είσοδος ως ADMIN", use_container_width=True):
+                if admin_password() and pwd == admin_password():
+                    st.session_state.role = "ADMIN"
+                    st.rerun()
+                else:
+                    st.error("Λανθασμένος κωδικός.")
+
+
+WH_KIND_LABEL = {"bins": "Θέσεις (bins)", "cases": "Κιβώτια"}
+ROLE_LABEL = {"USER": "Χρήστης", "ADMIN": "Διαχειριστής"}
+
+
+def _wh_label(w: str) -> str:
+    return str(w).replace("_", " ")
+
+
+def _who_am_i():
+    """«Ποιος είσαι;» — ΜΙΑ φορά, στη στήλη αριστερά, για όλη τη σελίδα (διαφορές και κιβώτια).
+    Το όνομα μπαίνει σε κάθε διόρθωση/σημείωση (ιστορικό: ποιος, τι, πότε)."""
+    try:
+        names = team_names()
+    except Exception:
+        names = []
+    cur_name = st.session_state.get("live_name")
+    sel = st.sidebar.selectbox("Ποιος είσαι;", ["—"] + names,
+                               index=(names.index(cur_name) + 1) if cur_name in names else 0,
+                               key="live_name_sel",
+                               help="Το όνομά σου γράφεται σε κάθε διόρθωση και σημείωση (ιστορικό).")
+    if sel != "—":
+        st.session_state.live_name = sel
 
 
 def app_view():
     role = st.session_state.role
-    st.sidebar.success(f"Συνδεδεμένος ως **{role}**")
-    if st.sidebar.button("Αποσύνδεση"):
-        _close_open_code(None)   # ελευθέρωσε τυχόν κίτρινο
-        st.session_state.clear()
-        st.rerun()
 
-    checks_on = st.sidebar.toggle("Έλεγχοι import", value=True,
-                                  help="Αν το κλείσεις, αγνοούνται οι προειδοποιήσεις και "
-                                       "επιτρέπεται το upload χωρίς επιβεβαίωση.")
+    # ---------- ΣΤΗΛΗ ΑΡΙΣΤΕΡΑ ----------
+    st.sidebar.markdown('<div class="apg-brand">Απογραφή αποθήκης</div>', unsafe_allow_html=True)
+    st.sidebar.caption(f"Σύνδεση: {ROLE_LABEL.get(role, role)}")
+    warehouse = st.sidebar.selectbox("Αποθήκη", list(WAREHOUSES.keys()), format_func=_wh_label)
+    _who_am_i()
+    st.sidebar.divider()
 
+    checks_on = True
     if role == "ADMIN":
         try:
             n_pending = len(load_access_state()[0])
         except Exception:
             n_pending = None
         if n_pending:
-            st.sidebar.warning(f"🔔 **{n_pending}** νέα αιτήματα πρόσβασης — δες την καρτέλα «👤 Χρήστες».")
+            st.sidebar.warning(f"**{n_pending}** νέα αιτήματα πρόσβασης — δες την καρτέλα «Χρήστες».")
         if not user_password():
-            st.sidebar.caption("ℹ️ Η είσοδος USER είναι ανοιχτή χωρίς κωδικό. "
+            st.sidebar.caption("Η είσοδος USER είναι ανοιχτή χωρίς κωδικό. "
                                "Για κωδικό, πρόσθεσε `[user] password` στα Secrets.")
-        st.sidebar.divider()
-        st.sidebar.caption("Μετά από αλλαγή στη λίστα αποθηκών, δημοσίευσέ τη στην εφαρμογή:")
-        if st.sidebar.button("📡 Δημοσίευση αποθηκών"):
-            try:
-                cfg = publish_warehouses_config()
-                st.sidebar.success(f"Δημοσιεύτηκαν {len(cfg)} αποθήκες.")
-            except Exception as e:
-                st.sidebar.error(f"Σφάλμα: {e}")
+        with st.sidebar.expander("Ρυθμίσεις διαχειριστή"):
+            checks_on = st.toggle("Έλεγχοι import", value=True,
+                                  help="Αν το κλείσεις, αγνοούνται οι προειδοποιήσεις και "
+                                       "επιτρέπεται το upload χωρίς επιβεβαίωση.")
+            st.caption("Μετά από αλλαγή στη λίστα αποθηκών, δημοσίευσέ τη στην εφαρμογή:")
+            if st.button("Δημοσίευση αποθηκών", icon=":material/publish:", use_container_width=True):
+                try:
+                    cfg = publish_warehouses_config()
+                    st.success(f"Δημοσιεύτηκαν {len(cfg)} αποθήκες.")
+                except Exception as e:
+                    st.error(f"Σφάλμα: {e}")
+    if st.sidebar.button("Αποσύνδεση", icon=":material/logout:", use_container_width=True):
+        _close_open_code(None)   # ελευθέρωσε τυχόν κίτρινο
+        st.session_state.clear()
+        st.rerun()
 
-    st.title("📦 Διαχείριση Απογραφής")
-    warehouse = st.selectbox("Επέλεξε αποθήκη", list(WAREHOUSES.keys()))
+    # ---------- ΚΕΦΑΛΙΔΑ ----------
     wtype = WAREHOUSES[warehouse]
     is_retalia = warehouse in RETALIA_WAREHOUSES
-    st.caption(f"Τύπος αποθήκης: **{wtype}**" + ("  ·  ρετάλια" if is_retalia else ""))
+    kind = "Ρετάλια" if is_retalia else WH_KIND_LABEL.get(wtype, wtype)
+    st.markdown(f'<div class="apg-head"><div class="apg-title">{_wh_label(warehouse)}</div>'
+                f'<div class="apg-kind">{kind}</div></div>', unsafe_allow_html=True)
 
-    tabs = ["📊 Εξαγωγές", "📋 Live Διαφορές"]
+    tabs = ["Διαφορές", "Εξαγωγές"]
     if role == "ADMIN":
-        tabs.append("🛠 Import / Upload")
-        tabs.append("👤 Χρήστες")
+        tabs.append("Εισαγωγή / Backup")
+        tabs.append("Χρήστες")
     tab_objects = st.tabs(tabs)
     T = dict(zip(tabs, tab_objects))
 
     # ---------- LIVE ΔΙΑΦΟΡΕΣ ----------
-    with T["📋 Live Διαφορές"]:
+    with T["Διαφορές"]:
         live_view(warehouse, role)
 
     # ---------- ΕΞΑΓΩΓΕΣ ----------
-    with tab_objects[0]:
+    with T["Εξαγωγές"]:
+        st.caption("Αρχεία Excel με την τρέχουσα κατάσταση της αποθήκης, όπως είναι στη βάση αυτή τη στιγμή.")
         if wtype == "bins":
             c1, c2 = st.columns(2)
             with c1:
-                if st.button("🔽 Μόνο Διαφορές", use_container_width=True):
+                if st.button("Μόνο διαφορές", icon=":material/difference:", use_container_width=True):
                     _do_export(lambda: export_bins_differences(warehouse), f"DIFFERENCES_{warehouse}.xlsx")
             with c2:
-                if st.button("📥 Πλήρης Εξαγωγή (3 φύλλα)", use_container_width=True):
+                if st.button("Πλήρης εξαγωγή (3 φύλλα)", icon=":material/table_view:", use_container_width=True):
                     _do_export(lambda: export_bins_full(warehouse), f"{warehouse}_export.xlsx")
-            st.caption("Πλήρης = Αναλυτικά + Ανά Τοποθεσία + Σύνοψη (3 φύλλα).")
+            st.caption("Πλήρης = Αναλυτικά + Ανά τοποθεσία + Σύνοψη (3 φύλλα).")
         else:  # cases / ρετάλια
-            if st.button("🔽 Εξαγωγή Αποθήκης", use_container_width=True):
+            if st.button("Εξαγωγή αποθήκης", icon=":material/table_view:", use_container_width=True):
                 fn = (lambda: export_retalia(warehouse)) if is_retalia else (lambda: export_cases(warehouse))
                 _do_export(fn, f"{warehouse}_export.xlsx")
 
     # ---------- IMPORT / UPLOAD (admin) ----------
     if role == "ADMIN":
-        with T["🛠 Import / Upload"]:
-            st.write("1️⃣ Ανέβασε το Excel και χτίσε το JSON, 2️⃣ ανέβασέ το στη Firebase.")
+        with T["Εισαγωγή / Backup"]:
+            st.markdown("**Βήμα 1:** ανέβασε το Excel και χτίσε το JSON. **Βήμα 2:** ανέβασέ το στη Firebase.")
             if is_retalia:
                 st.info("Προσοχή: το upload ρεταλιών ΑΝΤΙΚΑΘΙΣΤΑ όλη την αποθήκη — "
                         "και όσα προστέθηκαν από την εφαρμογή. Χρήση κυρίως για αρχικό στήσιμο.")
             up = st.file_uploader("Excel αρχείο", type=["xlsx"], key=f"up_{warehouse}")
-            if st.button("🔧 Χτίσιμο JSON", use_container_width=True):
+            if st.button("Χτίσιμο JSON", icon=":material/build:", use_container_width=True):
                 if not up:
                     st.warning("Διάλεξε πρώτα Excel.")
                 else:
@@ -1187,7 +1253,7 @@ def app_view():
                 built = st.session_state.get("built_json", {})
                 warnings = st.session_state.get("built_warnings", []) if checks_on else []
                 for w in warnings:
-                    st.warning("⚠️ " + w)
+                    st.warning(w)
 
                 if not built:
                     # Ποτέ upload 0 εγγραφών: θα άδειαζε όλη την αποθήκη.
@@ -1195,7 +1261,7 @@ def app_view():
                              "Μάλλον λάθος αρχείο ή αποθήκη. Το upload είναι κλειστό.")
                 else:
                     st.download_button(
-                        "💾 Κατέβασε το ΝΕΟ JSON (από το Excel — δεν είναι backup της βάσης)",
+                        "Κατέβασε το ΝΕΟ JSON (από το Excel — δεν είναι backup της βάσης)", icon=":material/download:",
                         data=json.dumps(built, ensure_ascii=False, indent=2).encode("utf-8"),
                         file_name=f"apothiki_{warehouse}.json",
                         mime="application/json",
@@ -1208,8 +1274,8 @@ def app_view():
 
                     # --- BACKUP πριν το upload (ΑΣΠΙΔΑ) ---
                     st.divider()
-                    st.markdown("**🛟 Backup πριν το upload** (τα ΤΩΡΙΝΑ δεδομένα της βάσης)")
-                    if st.button("📥 Φτιάξε backup τρέχουσας αποθήκης", use_container_width=True):
+                    st.markdown("**Backup πριν το upload** (τα ΤΩΡΙΝΑ δεδομένα της βάσης)")
+                    if st.button("Φτιάξε backup τρέχουσας αποθήκης", icon=":material/backup:", use_container_width=True):
                         try:
                             st.session_state.backup_bytes = backup_warehouse_bytes(warehouse)
                             st.session_state.backup_for = warehouse
@@ -1224,7 +1290,7 @@ def app_view():
                         st.caption(f"Backup έτοιμο ({len(st.session_state.backup_bytes) / 1024:,.0f} KB"
                                    + (f", {b_at.strftime('%H:%M:%S')}" if b_at else "") + ").")
                         st.download_button(
-                            "💾 Κατέβασε το backup (JSON)",
+                            "Κατέβασε το backup (JSON)", icon=":material/download:",
                             data=st.session_state.backup_bytes,
                             file_name=f"BACKUP_{warehouse}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
                             mime="application/json",
@@ -1234,18 +1300,18 @@ def app_view():
                         st.caption("Πρώτα πάτα «Φτιάξε backup» και κατέβασέ το — αλλιώς το upload μένει κλειστό.")
 
                     # Το κλειδί αλλάζει σε κάθε νέο backup -> το τικ πρέπει να ξαναμπεί.
-                    backup_done = st.checkbox("✅ Έχω κατεβάσει το backup", disabled=not backup_ready,
+                    backup_done = st.checkbox("Έχω κατεβάσει το backup", disabled=not backup_ready,
                                               key=f"bk_done_{warehouse}_{st.session_state.get('backup_at')}")
 
                     clear_idx = st.checkbox(
-                        "🧹 Νέα απογραφή: σβήσε και το παλιό index διαφορών αυτής της αποθήκης",
+                        "Νέα απογραφή: σβήσε και το παλιό index διαφορών αυτής της αποθήκης",
                         value=True,
                         help="Το upload σβήνει τις μετρήσεις, άρα το παλιό index (πράσινα/μωβ) δεν "
                              "ισχύει πια. Μετά το upload ο admin χτίζει νέο index από την εφαρμογή. "
                              "Το παλιό index υπάρχει μέσα στο backup.")
 
                     st.warning("Το Upload ΑΝΤΙΚΑΘΙΣΤΑ τα δεδομένα της αποθήκης στη Firebase.")
-                    if st.button("📡 Upload στη Firebase", type="primary",
+                    if st.button("Upload στη Firebase", icon=":material/cloud_upload:", type="primary",
                                  use_container_width=True,
                                  disabled=not (confirmed and backup_ready and backup_done)):
                         try:
@@ -1265,7 +1331,7 @@ def app_view():
 
             # --- ΕΠΑΝΑΦΟΡΑ από backup ---
             st.divider()
-            st.markdown("**♻️ Επαναφορά από backup**")
+            st.markdown("**Επαναφορά από backup**")
             st.caption("Ανέβασε ένα backup JSON για να επαναφέρεις την αποθήκη όπως ήταν.")
             restore_file = st.file_uploader("Backup JSON", type=["json"], key=f"restore_{warehouse}")
             if restore_file:
@@ -1286,7 +1352,7 @@ def app_view():
                     blocked = False
                     if src_wh is not None and src_wh != warehouse:
                         st.error(f"Αυτό το backup είναι της αποθήκης '{src_wh}', όχι της '{warehouse}'. "
-                                 "Διάλεξε τη σωστή αποθήκη πάνω.")
+                                 "Διάλεξε τη σωστή αποθήκη αριστερά.")
                         blocked = True
                     elif not isinstance(products, dict) or n == 0:
                         st.error("Το backup δεν έχει εγγραφές — η επαναφορά θα άδειαζε την αποθήκη.")
@@ -1305,7 +1371,7 @@ def app_view():
 
                     sure = st.checkbox(f"Ναι, αντικατάστησε την αποθήκη '{warehouse}' με αυτό το backup.",
                                        key=f"restore_ok_{warehouse}", disabled=blocked)
-                    if st.button("♻️ Επαναφορά αποθήκης", use_container_width=True,
+                    if st.button("Επαναφορά αποθήκης", icon=":material/restore:", use_container_width=True,
                                  disabled=blocked or not sure):
                         try:
                             restore_warehouse(warehouse, products, diff_idx, with_index=has_idx)
@@ -1321,12 +1387,14 @@ def app_view():
 
     # ---------- ΧΡΗΣΤΕΣ (admin) ----------
     if role == "ADMIN":
-        with T["👤 Χρήστες"]:
+        with T["Χρήστες"]:
             users_view()
 
 
-STATUS_COLORS = {"open": "#FFFFFF", "checking": "#FFF9C4", "checked": "#C8E6C9", "verified": "#E1BEE7"}
-STATUS_LABEL = {"open": "", "checking": "⏳", "checked": "✓", "verified": "✓✓"}
+STATUS_COLORS = {"open": "#FFFFFF", "checking": "#FFF4CC", "checked": "#DFF1E1", "verified": "#ECE3F5"}
+STATUS_LABEL = {"open": "Ανοιχτό", "checking": "Σε έλεγχο", "checked": "Ελέγχθηκε", "verified": "Επαληθεύτηκε"}
+# Χρώμα «κουκκίδας» για υπόμνημα/μετρητές (πιο έντονο από το φόντο της γραμμής).
+STATUS_DOT = {"open": "#9AA5B1", "checking": "#E0A800", "checked": "#2E8B57", "verified": "#7B4FA8"}
 FILTERS = {"Όλες": None, "Ανέλεγκτες": ("open", "checking"), "Ελεγμένες": ("checked",),
            "Επαληθευμένες": ("verified",)}
 
@@ -1351,15 +1419,40 @@ def _close_open_code(warehouse):
 # ============================================================
 CASES_LIVE_WAREHOUSES = [w for w, k in WAREHOUSES.items() if k == "cases" and w not in RETALIA_WAREHOUSES]
 CASE_CATS = {
-    "missing": ("🔴 Δεν βρέθηκαν", "#FFCDD2"),
-    "new":     ("🟢 Βρέθηκαν ενώ δεν ήταν στη λίστα", "#C8E6C9"),
-    "found":   ("🔵 Βρέθηκαν κανονικά", "#BBDEFB"),
-    "other":   ("⚪ Άλλη κατάσταση", "#EEEEEE"),
+    "missing": ("Δεν βρέθηκαν", "#FBE3E3"),
+    "new":     ("Βρέθηκαν εκτός λίστας", "#DFF1E1"),
+    "found":   ("Βρέθηκαν κανονικά", "#E1ECF8"),
+    "other":   ("Άλλη κατάσταση", "#EEF0F3"),
 }
+CASE_DOT = {"missing": "#C0392B", "new": "#2E8B57", "found": "#1F4E8C", "other": "#9AA5B1"}
 CASE_COLS = ["ΚΑΤΗΓΟΡΙΑ", "CASE", "ΠΕΡΙΓΡΑΦΗ", "ΔΙΑΣΤΑΣΗ", "ΑΝΑΜ. ΤΟΠΟΘΕΣΙΑ", "ΒΡΕΘΗΚΕ ΣΕ", "ΘΕΣΗ",
              "ΣΗΜΕΙΩΣΕΙΣ", "ΔΕΝ ΜΕΤΡΑΜΕ", "ΑΠΟ", "ΩΡΑ", "ΦΥΛΛΑ", "ΣΕ ΑΛΛΗ ΤΟΠΟΘΕΣΙΑ", "ΚΩΔΙΚΟΣ"]
 CASE_OPTIONAL_COLS = ["ΣΗΜΕΙΩΣΕΙΣ", "ΔΕΝ ΜΕΤΡΑΜΕ", "ΣΕ ΑΛΛΗ ΤΟΠΟΘΕΣΙΑ"]   # κρύβονται αν είναι όλες κενές
-EXCLUDED_COLOR = "#E0E0E0"
+EXCLUDED_COLOR = "#ECEDEF"
+
+
+def fmt_view(v) -> str:
+    """ΜΟΝΟ για εμφάνιση στην οθόνη: χωρίς «1e-05» / «5.55e-17» από πράξεις δεκαδικών."""
+    try:
+        v = round(float(v), 6) + 0.0
+    except (TypeError, ValueError):
+        return str(v)
+    if v == int(v):
+        return fmt_num(v)
+    return f"{v:.6f}".rstrip("0").rstrip(".")
+
+
+def _tbl_height(n_rows: int, cap: int = 640) -> int:
+    """Ύψος πίνακα ίσο με τις γραμμές που υπάρχουν (όχι άδειες γραμμές από κάτω)."""
+    return int(min(cap, 38 + 35 * max(1, n_rows)))
+
+
+def _legend(items) -> None:
+    """Μετρητές με χρωματιστή κουκκίδα: items = [(ετικέτα, αριθμός, χρώμα)]."""
+    html = "".join(
+        f'<span class="apg-pill"><span class="apg-dot" style="background:{c}"></span>'
+        f'{lbl} <b>{n}</b></span>' for lbl, n, c in items)
+    st.markdown(f'<div class="apg-legend">{html}</div>', unsafe_allow_html=True)
 CASE_DATA_COLS = ["CASE", "ΚΩΔΙΚΟΣ", "ΠΕΡΙΓΡΑΦΗ", "ΔΙΑΣΤΑΣΗ", "ΦΥΛΛΑ", "ΑΝΑΜ. ΤΟΠΟΘΕΣΙΑ", "ΒΡΕΘΗΚΕ ΣΕ", "ΘΕΣΗ"]
 
 
@@ -1594,7 +1687,7 @@ def case_rows(data: dict) -> list:
             "CASE": str(serial), "ΚΩΔΙΚΟΣ": _txt(c.get("ΚΩΔΙΚΟΣ")), "ΠΕΡΙΓΡΑΦΗ": _txt(c.get("ΠΕΡΙΓΡΑΦΗ")),
             "ΔΙΑΣΤΑΣΗ": _txt(c.get("διάσταση")), "ΦΥΛΛΑ": _txt(leaves) if is_new else "",
             "ΑΝΑΜ. ΤΟΠΟΘΕΣΙΑ": exp_loc, "ΒΡΕΘΗΚΕ ΣΕ": ", ".join(found_locs), "ΘΕΣΗ": pos,
-            "ΑΠΟ": ", ".join(users), "ΩΡΑ": ", ".join(times), "ΣΕ ΑΛΛΗ ΤΟΠΟΘΕΣΙΑ": "⚠️ ΝΑΙ" if other_loc else "",
+            "ΑΠΟ": ", ".join(users), "ΩΡΑ": ", ".join(times), "ΣΕ ΑΛΛΗ ΤΟΠΟΘΕΣΙΑ": "ΝΑΙ" if other_loc else "",
         })
     rows.sort(key=lambda r: r["CASE"])
     return rows
@@ -1631,31 +1724,25 @@ def filter_case_rows(rows, cats, only_other_loc=False, locs=None, search="", hid
 
 def cases_view(warehouse: str, role: str = "USER"):
     can_edit = role == "ADMIN" or bool(user_password())
-    st.caption("Κάνε κλικ σε ένα κιβώτιο: ανοίγει παράθυρο για σημείωση / «Βρέθηκε» / «Δεν μετράμε» "
-               "και μία «💾 Αποθήκευση». Οι αλλαγές τις βλέπουν όλοι και βγαίνουν στο export.")
     fl = st.session_state.pop("cases_flash", None)
     if fl:
         st.success(fl)
     name = None
     if can_edit:
-        names = team_names()
-        cur_name = st.session_state.get("live_name")
+        _sel = st.session_state.get("live_name_sel")
+        name = _sel if _sel and _sel != "—" else None   # όπως πριν: χωρίς επιλογή, καμία εγγραφή
         k = f"ca_{warehouse}_"
-        c1, c2 = st.columns([1, 3])
+        c1, _c2 = st.columns([2, 3])
         with c1:
-            sel = st.selectbox("Ποιος είσαι;", ["—"] + names,
-                               index=(names.index(cur_name) + 1) if cur_name in names else 0, key=k + "name")
-            if sel != "—":
-                st.session_state.live_name = sel
-                name = sel
-        with c2:
             try:
                 all_cases = sorted(load_cases(warehouse))
             except Exception:
                 all_cases = []
             sn = st.session_state.get(k + "search_n", 0)
-            srch = st.selectbox("ή άνοιξε κιβώτιο με αναζήτηση (γράψε τον αριθμό)", ["—"] + all_cases,
-                                key=f"{k}search_{sn}")
+            srch = st.selectbox("Άνοιγμα κιβωτίου (γράψε τον αριθμό)", ["—"] + all_cases,
+                                key=f"{k}search_{sn}",
+                                help="Ή κάνε κλικ σε μια γραμμή του πίνακα. Ανοίγει παράθυρο για σημείωση, "
+                                     "«Βρέθηκε» ή «Δεν μετράμε». Κάθε αλλαγή γράφεται με όνομα και ώρα.")
             if srch != "—":
                 st.session_state[k + "search_n"] = sn + 1     # την επόμενη φορά ξανά «—»
                 st.session_state.cases_pick = srch
@@ -1664,14 +1751,14 @@ def cases_view(warehouse: str, role: str = "USER"):
             if name:
                 _case_dialog(warehouse, pick, name)
             else:
-                st.warning("Διάλεξε πρώτα το όνομά σου («Ποιος είσαι;») και ξαναπάτα το κιβώτιο.")
+                st.warning("Διάλεξε πρώτα το όνομά σου στο «Ποιος είσαι;» αριστερά και ξαναπάτα το κιβώτιο.")
     else:
         st.session_state.pop("cases_pick", None)
         st.info("Προβολή μόνο: για σημειώσεις/αλλαγές χρειάζεται κωδικός USER στα Secrets.")
     _cases_live(warehouse)
 
 
-@st.dialog("📦 Κιβώτιο", width="large")
+@st.dialog("Κιβώτιο", width="large")
 def _case_dialog(warehouse: str, serial: str, name: str):
     try:
         c = _case_ref(warehouse, serial).get()          # ζωντανά από τη βάση τη στιγμή που ανοίγει
@@ -1682,7 +1769,7 @@ def _case_dialog(warehouse: str, serial: str, name: str):
         st.warning(f"Το κιβώτιο {serial} δεν υπάρχει πια στη βάση (ίσως ξαναφορτώθηκε η αποθήκη).")
         return
     r = case_rows({serial: c})[0]
-    st.markdown(f"### {serial}")
+    st.markdown(f'<div class="apg-dlg-title">{_html.escape(str(serial))}</div>', unsafe_allow_html=True)
     st.markdown(f"**{r['ΠΕΡΙΓΡΑΦΗ'] or '—'}** · {r['ΔΙΑΣΤΑΣΗ'] or '—'}")
     info = [f"Κατάσταση: **{r['ΚΑΤΗΓΟΡΙΑ']}**"]
     if r["ΑΝΑΜ. ΤΟΠΟΘΕΣΙΑ"]:
@@ -1697,20 +1784,21 @@ def _case_dialog(warehouse: str, serial: str, name: str):
         info.append(f"φύλλα {r['ΦΥΛΛΑ']}")
     st.markdown(" · ".join(info))
     if r["_excl"]:
-        st.info(f"🚫 Δεν μετράμε — {r['ΔΕΝ ΜΕΤΡΑΜΕ'].replace('🚫 ', '', 1)}")
+        st.info(f"Δεν μετράμε — {r['ΔΕΝ ΜΕΤΡΑΜΕ'].replace('🚫 ', '', 1)}")
     notes = _case_notes(c)
     if notes:
+        st.caption("Ιστορικό (ποιος, πότε, τι):")
         st.dataframe(pd.DataFrame([{"ΑΠΟ": _txt(n.get("user")), "ΩΡΑ": _txt(n.get("timestamp")),
                                     "ΣΗΜΕΙΩΣΗ": _txt(n.get("κείμενο"))} for n in notes]),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, use_container_width=True, height=_tbl_height(len(notes), cap=300))
 
     with st.form(f"case_dlg_{serial}"):
-        note = st.text_area("📝 Σημείωση (προαιρετικό)", height=80)
+        note = st.text_area("Σημείωση (προαιρετικό)", height=80)
         found = None
         if r["_cat"] == "missing":
-            f1, f2, f3 = st.columns([1, 1, 2])
+            f1, f2, f3 = st.columns([1, 1, 2], vertical_alignment="bottom")
             with f1:
-                is_found = st.checkbox("✅ Βρέθηκε")
+                is_found = st.checkbox("Βρέθηκε")
             with f2:
                 exp = r["ΑΝΑΜ. ΤΟΠΟΘΕΣΙΑ"]
                 loc = st.selectbox("Τοποθεσία", LOCATIONS,
@@ -1718,15 +1806,15 @@ def _case_dialog(warehouse: str, serial: str, name: str):
             with f3:
                 pos = st.text_input("Θέση (υποχρεωτικό αν βρέθηκε)")
         excl_now = r["_excl"]
-        e1, e2 = st.columns([1, 2])
+        e1, e2 = st.columns([1, 2], vertical_alignment="bottom")
         with e1:
-            excl = st.checkbox("🚫 Δεν το μετράμε", value=excl_now)
+            excl = st.checkbox("Δεν το μετράμε", value=excl_now)
         with e2:
             reason = st.text_input("Λόγος (αν δεν το μετράμε)",
                                    value="" if not excl_now else "", disabled=False)
         b1, b2 = st.columns(2)
-        save = b1.form_submit_button("💾 Αποθήκευση", type="primary", use_container_width=True)
-        cancel = b2.form_submit_button("✖ Κλείσιμο", use_container_width=True)
+        save = b1.form_submit_button("Αποθήκευση", icon=":material/save:", type="primary", use_container_width=True)
+        cancel = b2.form_submit_button("Κλείσιμο", icon=":material/close:", use_container_width=True)
     if cancel:
         st.rerun()
     if save:
@@ -1748,15 +1836,15 @@ def _case_dialog(warehouse: str, serial: str, name: str):
             return
         done = []
         if res.get("found") == "ok":
-            done.append(f"✅ βρέθηκε (θέση {pos.strip()})")
+            done.append(f"βρέθηκε (θέση {pos.strip()})")
         elif res.get("found") == "already":
-            done.append("⚠️ είχε ήδη βρεθεί από άλλον — δεν άλλαξε")
+            done.append("είχε ήδη βρεθεί από άλλον — δεν άλλαξε")
         if res.get("excl") == "ok":
-            done.append("🚫 δεν μετράμε" if exclude else "↩️ μετράμε ξανά")
+            done.append("δεν μετράμε" if exclude else "μετράμε ξανά")
         if res.get("note") == "ok":
-            done.append("📝 σημείωση")
+            done.append("σημείωση")
         load_cases.clear()
-        st.session_state.cases_flash = f"💾 {serial}: " + " · ".join(done)
+        st.session_state.cases_flash = f"Αποθηκεύτηκε {serial}: " + " · ".join(done)
         st.rerun()
 
 
@@ -1776,13 +1864,13 @@ def _cases_live(warehouse: str):
     n_excl = len(rows) - len(act)
     m = st.columns(6)
     m[0].metric("Σύνολο", len(rows))
-    m[1].metric("🔴 Δεν βρέθηκαν", cnt["missing"])
-    m[2].metric("🟢 Εκτός λίστας", cnt["new"])
-    m[3].metric("🔵 Βρέθηκαν", cnt["found"])
-    m[4].metric("⚠️ Σε άλλη τοποθεσία", n_other_loc)
-    m[5].metric("🚫 Δεν μετράμε", n_excl)
+    m[1].metric("Δεν βρέθηκαν", cnt["missing"])
+    m[2].metric("Εκτός λίστας", cnt["new"])
+    m[3].metric("Βρέθηκαν", cnt["found"])
+    m[4].metric("Σε άλλη τοποθεσία", n_other_loc)
+    m[5].metric("Δεν μετράμε", n_excl)
     st.caption(f"Ενημέρωση κάθε ~{LIVE_REFRESH_SEC}'' · τελευταία: {now_local().strftime('%H:%M:%S')}"
-               + (f" · ⚪ άλλη κατάσταση: {cnt['other']}" if cnt["other"] else ""))
+               + (f" · άλλη κατάσταση: {cnt['other']}" if cnt["other"] else ""))
 
     k = f"cs_{warehouse}_"
     cat_keys = [c for c in CASE_CATS if c != "other" or cnt["other"]]
@@ -1799,11 +1887,12 @@ def _cases_live(warehouse: str):
                               placeholder="Όλες")
     g1, g2 = st.columns([3, 2])
     with g1:
-        search = st.text_input("🔎 Αναζήτηση (case, κωδικός, περιγραφή, διάσταση, θέση, χρήστης…)", key=k + "q")
+        search = st.text_input("Αναζήτηση", key=k + "q",
+                               placeholder="case, κωδικός, περιγραφή, διάσταση, θέση, χρήστης…")
     with g2:
         only_other = st.checkbox("Μόνο όσα βρέθηκαν σε άλλη τοποθεσία", key=k + "oth")
         show_excl = st.checkbox(f"Δείξε και τα «δεν μετράμε» ({n_excl})", key=k + "exc")
-    with st.expander("🚫 Απόκρυψη κιβωτίων που δεν θα μετρηθούν"):
+    with st.expander("Απόκρυψη κιβωτίων που δεν θα μετρηθούν"):
         all_desc = sorted({r["ΠΕΡΙΓΡΑΦΗ"] for r in rows if r["ΠΕΡΙΓΡΑΦΗ"]})
         hide_desc = st.multiselect("Κρύψε αυτές τις περιγραφές", all_desc, key=k + "hd",
                                    placeholder="Διάλεξε περιγραφές…")
@@ -1811,25 +1900,34 @@ def _cases_live(warehouse: str):
                                    key=k + "ht")
 
     shown = filter_case_rows(rows, cats, only_other, locs, search, hide_desc, hide_terms, show_excl)
-    st.write(f"Εμφανίζονται: **{len(shown)}** / {len(rows)}")
+    _who = st.session_state.get("live_name_sel")
+    st.caption(f"Εμφανίζονται: **{len(shown)}** / {len(rows)} · κλικ σε μια γραμμή για να ανοίξει το κιβώτιο"
+               + (f" · αλλαγές ως **{_who}**" if _who and _who != "—" else ""))
     if not shown:
         return
     df = pd.DataFrame(shown)
     colors = [EXCLUDED_COLOR if x else CASE_CATS[c][1] for c, x in zip(df["_cat"], df["_excl"])]
+    xl_fills = [("excl" if x else c) for c, x in zip(df["_cat"], df["_excl"])]
     df = df[CASE_COLS]
     df = df.drop(columns=[c for c in CASE_OPTIONAL_COLS if not any(r[c] for r in shown)])
-    styled = df.style.apply(lambda col: [f"background-color: {c}; color: #000" for c in colors], axis=0)
+    if "ΔΕΝ ΜΕΤΡΑΜΕ" in df.columns:        # μόνο εμφάνιση (το export της αποθήκης μένει ίδιο)
+        df["ΔΕΝ ΜΕΤΡΑΜΕ"] = df["ΔΕΝ ΜΕΤΡΑΜΕ"].astype(str).str.replace("🚫 ", "", n=1, regex=False)
+    styled = df.style.apply(lambda col: [f"background-color: {c}; color: #1F2933" for c in colors], axis=0)
     clicked, tbl_key = _table_click(f"cs_tbl_{warehouse}", [r["CASE"] for r in shown])
     if clicked:
         st.session_state.cases_pick = clicked
         st.rerun()
-    st.caption("👆 Κάνε κλικ σε ένα κιβώτιο — ανοίγει παράθυρο για αλλαγές.")
-    st.dataframe(styled, hide_index=True, use_container_width=True, height=680, key=tbl_key,
-                 on_select="rerun", selection_mode=["single-row", "single-cell"])
+    st.dataframe(styled, hide_index=True, use_container_width=True, height=_tbl_height(len(shown)),
+                 key=tbl_key, on_select="rerun", selection_mode="single-cell",
+                 column_config={"CASE": st.column_config.Column(width="small"),
+                                "ΚΑΤΗΓΟΡΙΑ": st.column_config.Column(width="medium"),
+                                "ΠΕΡΙΓΡΑΦΗ": st.column_config.Column(width="large"),
+                                "ΘΕΣΗ": st.column_config.Column(width="small"),
+                                "ΑΠΟ": st.column_config.Column(width="small"),
+                                "ΦΥΛΛΑ": st.column_config.Column(width="small"),
+                                "ΣΗΜΕΙΩΣΕΙΣ": st.column_config.Column(width="large")})
     try:
-        out = io.BytesIO()
-        df.to_excel(out, index=False, sheet_name="Κιβώτια")
-        st.download_button("📥 Κατέβασε αυτό που βλέπεις (Excel)", out.getvalue(),
+        st.download_button("Excel με όσα βλέπεις", _view_excel(df, xl_fills), icon=":material/download:",
                            file_name=f"kivotia_{now_local().strftime('%Y%m%d_%H%M')}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            key=k + "dl")
@@ -1838,7 +1936,6 @@ def _cases_live(warehouse: str):
 
 
 def live_view(warehouse: str, role: str):
-    st.subheader("📋 Live Διαφορές")
     _oc = st.session_state.get("live_open")
     if _oc and _oc.get("wh") != warehouse:
         _close_open_code(_oc.get("wh"))       # άλλαξε αποθήκη -> ελευθερώνουμε το κίτρινο
@@ -1859,13 +1956,14 @@ def live_view(warehouse: str, role: str):
         if bf:
             st.success(bf)
         bn = st.session_state.get("build_n", 0)
-        with st.expander("🛠 Χτίσιμο index διαφορών (admin)"):
+        with st.expander("Χτίσιμο index διαφορών (admin)"):
             st.caption(f"Όπως το κουμπί «Χτίσιμο index» της εφαρμογής: διαβάζει ΟΛΗ την αποθήκη "
                        f"**{warehouse}** μία φορά και ξαναφτιάχνει τη λίστα διαφορών για όλες τις "
                        "τοποθεσίες. Τα πράσινα/μωβ κρατιούνται, τα κίτρινα γίνονται λευκά. "
                        "Οι μετρήσεις ΔΕΝ αγγίζονται.")
             sure_b = st.checkbox("Ναι, θέλω να ξαναχτιστεί", key=f"build_sure_{warehouse}_{bn}")
-            if st.button("🔧 Χτίσιμο index", disabled=not sure_b, key=f"build_btn_{warehouse}_{bn}"):
+            if st.button("Χτίσιμο index", icon=":material/build:", disabled=not sure_b,
+                         key=f"build_btn_{warehouse}_{bn}"):
                 try:
                     with st.spinner("Χτίσιμο…"):
                         n = build_diff_index(warehouse)
@@ -1877,20 +1975,13 @@ def live_view(warehouse: str, role: str):
                 except Exception as e:
                     st.error(f"Σφάλμα στο χτίσιμο: {e}")
 
-    c1, c2 = st.columns(2)
+    c1, _c2 = st.columns([1, 3])
     with c1:
-        names = team_names()
-        cur_name = st.session_state.get("live_name")
-        name = st.selectbox("Ποιος είσαι;", ["—"] + names,
-                            index=(names.index(cur_name) + 1) if cur_name in names else 0,
-                            key="live_name_sel")
-        if name != "—":
-            st.session_state.live_name = name
-    with c2:
         location = st.selectbox("Τοποθεσία", LOCATIONS, key="live_loc")
     name = st.session_state.get("live_name")
     if not name:
-        st.info("Διάλεξε πρώτα το όνομά σου — μπαίνει σε κάθε διόρθωση όπως στην εφαρμογή.")
+        st.info("Διάλεξε πρώτα το όνομά σου στο «Ποιος είσαι;» αριστερά — μπαίνει σε κάθε διόρθωση "
+                "(ιστορικό), όπως στην εφαρμογή.")
         return
 
     oc = st.session_state.get("live_open")
@@ -1943,51 +2034,59 @@ def _live_list(warehouse, location, name):
         who = r.get("vby") if s == "verified" else r.get("by") if s in ("checked", "checking") else ""
         data.append({"ΚΩΔΙΚΟΣ": code, "ΠΕΡΙΓΡΑΦΗ": r.get("desc", ""),
                      "ΔΙΑΦΟΡΑ": float(r.get("d") or 0), "ΜΕΤΡΗΣΗ": float(r.get("m") or 0),
-                     "ΚΑΤΑΣΤΑΣΗ": f"{STATUS_LABEL[s]} {who or ''}".strip(), "_s": s})
+                     "ΚΑΤΑΣΤΑΣΗ": STATUS_LABEL[s] + (f" · {who}" if who else ""), "_s": s})
     data.sort(key=lambda x: x["ΚΩΔΙΚΟΣ"])
 
     counts = {k: sum(1 for x in data if x["_s"] == k) for k in STATUS_COLORS}
-    st.caption(f"Ενημέρωση κάθε ~{LIVE_REFRESH_SEC}'' · τελευταία: {now_local().strftime('%H:%M:%S')} · "
-               f"⬜ {counts['open']}  🟨 {counts['checking']}  🟩 {counts['checked']}  🟪 {counts['verified']}")
-    f1, f2 = st.columns([1, 2])
+    _legend([("Ανοιχτά", counts["open"], STATUS_DOT["open"]),
+             ("Σε έλεγχο", counts["checking"], STATUS_DOT["checking"]),
+             ("Ελέγχθηκαν", counts["checked"], STATUS_DOT["checked"]),
+             ("Επαληθεύτηκαν", counts["verified"], STATUS_DOT["verified"])])
+    f1, f2 = st.columns([3, 2])
     with f1:
-        flt = st.radio("Φίλτρο", list(FILTERS), horizontal=False, key="live_filter",
+        flt = st.radio("Φίλτρο", list(FILTERS), horizontal=True, key="live_filter",
                        label_visibility="collapsed")
     with f2:
-        q = st.text_input("🔎 Αναζήτηση κωδικού/περιγραφής", key="live_q").strip().lower()
+        q = st.text_input("Αναζήτηση κωδικού/περιγραφής", key="live_q", label_visibility="collapsed",
+                          placeholder="Αναζήτηση κωδικού ή περιγραφής…").strip().lower()
     shown = [x for x in data if (FILTERS[flt] is None or x["_s"] in FILTERS[flt])
              and (not q or q in x["ΚΩΔΙΚΟΣ"].lower() or q in str(x["ΠΕΡΙΓΡΑΦΗ"]).lower())]
-    st.write(f"Διαφορές: **{len(shown)}** / {len(data)}")
+    st.caption(f"Διαφορές: **{len(shown)}** / {len(data)} · ενημέρωση κάθε ~{LIVE_REFRESH_SEC}'' "
+               f"(τελευταία {now_local().strftime('%H:%M:%S')}) · κλικ σε μια γραμμή για να ανοίξει ο κωδικός")
     if not data:
         st.info("Δεν υπάρχει index διαφορών για αυτή την τοποθεσία. Ο admin το χτίζει από την εφαρμογή "
-                "ή από εδώ (🛠 Χτίσιμο index).")
+                "ή από εδώ («Χτίσιμο index»).")
         return
 
     df = pd.DataFrame(shown or [], columns=["ΚΩΔΙΚΟΣ", "ΠΕΡΙΓΡΑΦΗ", "ΔΙΑΦΟΡΑ", "ΜΕΤΡΗΣΗ", "ΚΑΤΑΣΤΑΣΗ", "_s"])
     colors = df["_s"].map(STATUS_COLORS).tolist()
     styled = (df.drop(columns=["_s"]).style
-              .apply(lambda col: [f"background-color: {c}; color: #000" for c in colors], axis=0)
-              .format({"ΔΙΑΦΟΡΑ": fmt_num, "ΜΕΤΡΗΣΗ": fmt_num}))
+              .apply(lambda col: [f"background-color: {c}; color: #1F2933" for c in colors], axis=0)
+              .map(lambda v: "color: #B42318; font-weight: 600" if isinstance(v, (int, float)) and v < 0 else "",
+                   subset=["ΔΙΑΦΟΡΑ"])
+              .format({"ΔΙΑΦΟΡΑ": fmt_view, "ΜΕΤΡΗΣΗ": fmt_view}))
     # Κλικ σε γραμμή -> ανοίγει ο κωδικός. Ο κωδικός βρίσκεται από τη λίστα που ΕΙΔΕ ο χρήστης
     # (αποθηκευμένη στο προηγούμενο σχέδιο), όχι από τη φρέσκια, ώστε να μην ανοίξει λάθος κωδικός
     # αν στο μεταξύ άλλαξε η λίστα. Το κλείδωμα ελέγχεται ζωντανά στη βάση τη στιγμή του ανοίγματος.
     clicked, tbl_key = _table_click(f"live_tbl_{warehouse}_{location}", [x["ΚΩΔΙΚΟΣ"] for x in shown])
     if clicked:
         _open_live_code(warehouse, location, clicked, name)
-    st.caption("👆 Κάνε κλικ σε έναν κωδικό για να τον ανοίξεις.")
-    st.dataframe(styled, hide_index=True, use_container_width=True, height=680, key=tbl_key,
-                 on_select="rerun", selection_mode=["single-row", "single-cell"])
+    st.dataframe(styled, hide_index=True, use_container_width=True, height=_tbl_height(len(shown)),
+                 key=tbl_key, on_select="rerun", selection_mode="single-cell",
+                 column_config={"ΔΙΑΦΟΡΑ": st.column_config.Column(width="small"),
+                                "ΜΕΤΡΗΣΗ": st.column_config.Column(width="small")})
 
     opts = [x["ΚΩΔΙΚΟΣ"] for x in shown]
     labels = {x["ΚΩΔΙΚΟΣ"]: f"{x['ΚΩΔΙΚΟΣ']} — {x['ΠΕΡΙΓΡΑΦΗ']}" for x in shown}
-    with st.expander("ή άνοιγμα από λίστα"):
+    with st.expander("Άνοιγμα κωδικού από λίστα"):
         o1, o2 = st.columns([4, 1])
         with o1:
             pick = st.selectbox("Άνοιγμα κωδικού", ["—"] + opts, key="live_pick",
                                 format_func=lambda c: labels.get(c, c))
         with o2:
             st.write("")
-            if st.button("📂 Άνοιγμα", use_container_width=True, disabled=pick == "—"):
+            if st.button("Άνοιγμα", icon=":material/open_in_new:", use_container_width=True,
+                         disabled=pick == "—"):
                 _open_live_code(warehouse, location, pick, name)
 
 
@@ -2034,8 +2133,8 @@ def _open_live_code(warehouse, location, code, name):
         st.rerun()                     # είναι ήδη ανοιχτός -> τίποτα (να μην ξαναγραφτούν σχόλια)
     if oc and oc.get("failed_sig"):
         st.session_state["live_switch_block"] = (
-            f"⚠️ Στον κωδικό {oc.get('code')} υπάρχει διόρθωση που ΔΕΝ αποθηκεύτηκε. "
-            "Πάτα πρώτα «🔄 Ξαναφόρτωσε» εκεί (ή ξαναγράψε τη σωστή ποσότητα) και μετά άνοιξε άλλον.")
+            f"Στον κωδικό {oc.get('code')} υπάρχει διόρθωση που ΔΕΝ αποθηκεύτηκε. "
+            "Πάτα πρώτα «Ξαναφόρτωσε» εκεί (ή ξαναγράψε τη σωστή ποσότητα) και μετά άνοιξε άλλον.")
         st.rerun()
     _close_open_code(warehouse)
     st.session_state.live_open = {"wh": warehouse, "loc": location, "code": code,
@@ -2126,7 +2225,7 @@ def _apply_edits(oc, edits, warehouse, location, code, name, known, applied) -> 
     except Exception:
         pass
     if partial is None:
-        st.session_state["live_flash"] = f"✅ Αποθηκεύτηκε ({_fmt_done(done)}).{d_txt}"
+        st.session_state["live_flash"] = f"Αποθηκεύτηκε ({_fmt_done(done)}).{d_txt}"
     else:
         ok = _fmt_done(partial.done)
         # Ό,τι έμεινε ανολοκλήρωτο: φρέσκο ξεκίνημα από τη βάση για να μη γραφτεί λάθος διαφορά.
@@ -2134,7 +2233,7 @@ def _apply_edits(oc, edits, warehouse, location, code, name, known, applied) -> 
         for k_ in ("product", "known", "applied"):
             oc.pop(k_, None)
         st.session_state["live_err_flash"] = {"code": code, "msg": (
-            f"⚠️ Η αποθήκευση σταμάτησε στο bin «{partial.failed_bin}» ({partial}). "
+            f"Η αποθήκευση σταμάτησε στο bin «{partial.failed_bin}» ({partial}). "
             + (f"Αποθηκεύτηκαν: {ok}. " if ok else "")
             + "Ο πίνακας ξαναφορτώθηκε από τη βάση — δες τα νούμερα (και το «Ιστορικό μετρήσεων» "
               f"του «{partial.failed_bin}») πριν ξαναγράψεις ό,τι λείπει.")}
@@ -2150,9 +2249,9 @@ def _live_detail(warehouse, location, name, can_edit):
         try:
             state, other = acquire_web_lock(warehouse, location, code, name, force=oc.get("force", False))
         except Exception as e:
-            st.markdown(f"### {code}")
+            st.markdown(f"#### Κωδικός {code}")
             st.error(f"Δεν έγινε έλεγχος στη βάση ({e}). Δοκίμασε ξανά σε λίγο.")
-            if st.button("✖ Κλείσιμο", key="oc_close_err"):
+            if st.button("Κλείσιμο", icon=":material/close:", key="oc_close_err"):
                 _close_open_code(warehouse); st.rerun()
             return
         oc["lock_checked"] = True
@@ -2160,9 +2259,9 @@ def _live_detail(warehouse, location, name, can_edit):
         oc["locked"] = state == "locked"
         load_diff_rows.clear()
 
-    st.markdown(f"### {code}")
+    st.markdown(f"#### Κωδικός {code}")
     if oc.get("lock_state") == "busy":
-        st.warning(f"⚠️ Αυτόν τον κωδικό τον ελέγχει **τώρα** ο/η **{oc['lock_other']}**. "
+        st.warning(f"Αυτόν τον κωδικό τον ελέγχει **τώρα** ο/η **{oc['lock_other']}**. "
                    "Θες να συνεχίσεις;")
         b1, b2 = st.columns(2)
         if b1.button("Συνέχεια", use_container_width=True):
@@ -2174,7 +2273,7 @@ def _live_detail(warehouse, location, name, can_edit):
         return
     if oc.get("lock_state") == "missing":
         st.error("Ο κωδικός δεν υπάρχει πια στο index (ίσως ξαναχτίστηκε). Κλείσ' τον και διάλεξε ξανά.")
-        if st.button("✖ Κλείσιμο"):
+        if st.button("Κλείσιμο", icon=":material/close:"):
             _close_open_code(warehouse); st.rerun()
         return
 
@@ -2193,8 +2292,8 @@ def _live_detail(warehouse, location, name, can_edit):
         oc["applied"] = {}
     product = oc["product"]
     known, applied = oc.setdefault("known", {}), oc.setdefault("applied", {})
-    st.caption(f"{product.get('ΠΕΡΙΓΡΑΦΗ', '')} · φορτώθηκε {oc['loaded']}"
-               + (" · 🟨 οι άλλοι βλέπουν ότι το ελέγχεις" if oc.get("locked") else ""))
+    st.caption(f"{product.get('ΠΕΡΙΓΡΑΦΗ', '')} · τοποθεσία {location} · φορτώθηκε {oc['loaded']} · ως **{name}**"
+               + (" · οι άλλοι βλέπουν ότι το ελέγχεις εσύ" if oc.get("locked") else ""))
 
     # Σε ποιες άλλες τοποθεσίες βρέθηκε (σημαντικό για μετακινήσεις)
     others = []
@@ -2217,15 +2316,18 @@ def _live_detail(warehouse, location, name, can_edit):
                          "ΣΩΣΤΗ ΠΟΣΟΤΗΤΑ": None, "ΣΧΟΛΙΟ": ""})
     ti, _tm0 = location_totals(product, location)
     tm = sum(known.values())          # μαζί με ό,τι αποθήκευσες από εδώ
-    st.write(f"Σύνολο {location}: αναμενόμενο **{fmt_num(ti)}** · μετρήθηκε **{fmt_num(tm)}** · "
-             f"διαφορά **{fmt_num(tm - ti)}**")
+    s1, s2, s3, _s4 = st.columns([1, 1, 1, 1.4])
+    s1.metric(f"Αναμενόμενο {location}", fmt_view(ti))
+    s2.metric("Μετρήθηκε", fmt_view(tm))
+    s3.metric("Διαφορά", fmt_view(tm - ti))
 
     edited = None
     if rows:
         ver = oc.get("ver", 0)
         if can_edit:
-            st.markdown("✍️ Γράψε τη **σωστή ποσότητα** στο bin και πάτα **Enter** — "
-                        "αποθηκεύεται αμέσως. Λάθος; Ξαναγράψε τη σωστή και Enter.")
+            st.markdown("Γράψε τη **σωστή ποσότητα** στη στήλη «ΣΩΣΤΗ ΠΟΣΟΤΗΤΑ» και πάτα **Enter** — "
+                        "αποθηκεύεται αμέσως, με το όνομά σου και την ώρα. "
+                        "Λάθος; Ξαναγράψε τη σωστή και Enter.")
         # Ο πίνακας μένει ΣΤΑΘΕΡΟΣ όσο είναι ανοιχτός ο κωδικός (ίδια δεδομένα + ίδιο key), ώστε
         # ό,τι γραφτεί — ακόμα και όσο τρέχει μια αποθήκευση — να μη χάνεται ποτέ.
         edited = st.data_editor(
@@ -2233,14 +2335,17 @@ def _live_detail(warehouse, location, name, can_edit):
             key=f"ed_{warehouse}_{location}_{code}_{oc.get('nonce', '')}_{ver}",
             disabled=["BIN", "ΡΑΦΙ", "ΑΝΑΜΕΝΟΜΕΝΟ", "ΜΕΤΡΗΘΗΚΕ"] + ([] if can_edit else ["ΣΩΣΤΗ ΠΟΣΟΤΗΤΑ", "ΣΧΟΛΙΟ"]),
             column_config={
-                "ΣΩΣΤΗ ΠΟΣΟΤΗΤΑ": st.column_config.NumberColumn(
+                "BIN": st.column_config.TextColumn(width="medium"),
+                "ΡΑΦΙ": st.column_config.TextColumn(width="small"),
+                "ΣΩΣΤΗ ΠΟΣΟΤΗΤΑ": st.column_config.NumberColumn(width="medium",
                     help="Γράψε τη ΣΩΣΤΗ τελική ποσότητα του bin. Το σύστημα γράφει μόνο του "
                          "τη διαφορά ως διόρθωση (όπως η εφαρμογή). Κενό = καμία αλλαγή.",
                     step=0.001),
-                "ΣΧΟΛΙΟ": st.column_config.TextColumn(help="Μπαίνει στη διόρθωση και βγαίνει στο export."),
+                "ΣΧΟΛΙΟ": st.column_config.TextColumn(width="large",
+                                                     help="Μπαίνει στη διόρθωση και βγαίνει στο export."),
             })
 
-    with st.expander("Ιστορικό μετρήσεων"):
+    with st.expander("Ιστορικό μετρήσεων (ποιος, τι, πότε)", expanded=True):
         hist = []
         for bname, b in bins.items():
             for mk, m in ((b or {}).get("μετρήσεις") or {}).items():
@@ -2248,7 +2353,16 @@ def _live_detail(warehouse, location, name, can_edit):
                     hist.append({"BIN": bname, "ΧΡΗΣΤΗΣ": m.get("user", ""), "ΩΡΑ": m.get("timestamp", ""),
                                  "ΠΟΣΟ": m.get("ποσότητα", 0), "ΣΧΟΛΙΟ": m.get("σχόλιο", ""),
                                  "ΡΑΦΙ": m.get("ραφι", "")})
-        st.dataframe(pd.DataFrame(hist), hide_index=True, use_container_width=True) if hist else st.write("—")
+        if hist:
+            st.dataframe(pd.DataFrame(hist), hide_index=True, use_container_width=True,
+                         height=_tbl_height(len(hist), cap=320),
+                         column_order=["ΩΡΑ", "ΧΡΗΣΤΗΣ", "BIN", "ΠΟΣΟ", "ΣΧΟΛΙΟ", "ΡΑΦΙ"],
+                         column_config={"ΧΡΗΣΤΗΣ": st.column_config.TextColumn("ΠΟΙΟΣ"),
+                                        "ΩΡΑ": st.column_config.TextColumn("ΠΟΤΕ"),
+                                        "ΠΟΣΟ": st.column_config.NumberColumn("ΔΙΟΡΘΩΣΗ (+/−)")})
+            st.caption("Όπως ήταν τη στιγμή που άνοιξε ο κωδικός· «Ξαναφόρτωσε» για τα πιο πρόσφατα.")
+        else:
+            st.caption("Καμία μέτρηση ακόμα.")
 
     flash = st.session_state.pop("live_flash", None)
     if flash:
@@ -2257,7 +2371,7 @@ def _live_detail(warehouse, location, name, can_edit):
     if isinstance(err_flash, dict) and err_flash.get("code") == code:
         st.error(err_flash.get("msg"))
     if applied:
-        st.caption("💾 Αποθηκευμένα από εδώ: " + " · ".join(
+        st.caption("Αποθηκεύτηκαν από εδώ: " + " · ".join(
             f"{b} → {fmt_num(known[b])}" + (" (σχόλιο)" if a.get("com") else "")
             for b, a in applied.items() if b in known))
 
@@ -2269,7 +2383,7 @@ def _live_detail(warehouse, location, name, can_edit):
         run_ver = oc.get("ver", 0)
         lock = _save_lock()
         if not lock.acquire(timeout=60):
-            st.warning("⏳ Τρέχει ακόμα προηγούμενη αποθήκευση — περίμενε λίγο.")
+            st.warning("Τρέχει ακόμα προηγούμενη αποθήκευση — περίμενε λίγο.")
             save_blocked = True
             edits = []
         else:
@@ -2295,16 +2409,18 @@ def _live_detail(warehouse, location, name, can_edit):
     with a2:
         cur_row = (load_diff_rows(warehouse, location) or {}).get(code) or {}
         already = row_status(cur_row) in ("checked", "verified")
-        chk = st.button("✓✓ Επαλήθευση" if already else "✓ Ελέγχθηκε", use_container_width=True,
-                        disabled=not can_edit)
+        chk = st.button("Επαλήθευση" if already else "Ελέγχθηκε",
+                        icon=":material/done_all:" if already else ":material/check:",
+                        type="primary", use_container_width=True, disabled=not can_edit,
+                        help=("2ος έλεγχος: γίνεται μωβ" if already else "Ο κωδικός γίνεται πράσινος για όλους"))
     with a3:
-        reload_ = st.button("🔄 Ξαναφόρτωσε", use_container_width=True)
+        reload_ = st.button("Ξαναφόρτωσε", icon=":material/refresh:", use_container_width=True)
     with a4:
-        close = st.button("✖ Κλείσιμο", use_container_width=True)
+        close = st.button("Κλείσιμο", icon=":material/close:", use_container_width=True)
 
     if save_blocked and (chk or close):
-        st.error("⚠️ Η διόρθωση που έγραψες ΔΕΝ αποθηκεύτηκε, γι' αυτό ο κωδικός δεν σημειώθηκε/δεν έκλεισε. "
-                 "Πάτα «🔄 Ξαναφόρτωσε», δες τα νέα νούμερα και ξαναγράψε τη σωστή ποσότητα.")
+        st.error("Η διόρθωση που έγραψες ΔΕΝ αποθηκεύτηκε, γι' αυτό ο κωδικός δεν σημειώθηκε/δεν έκλεισε. "
+                 "Πάτα «Ξαναφόρτωσε», δες τα νέα νούμερα και ξαναγράψε τη σωστή ποσότητα.")
         chk = close = False
     if chk:
         try:
@@ -2313,7 +2429,7 @@ def _live_detail(warehouse, location, name, can_edit):
             res = mark_checked_web(warehouse, location, code, name, tm - ti, tm)
             st.session_state.pop("live_open", None)
             load_diff_rows.clear()
-            st.session_state.live_list_flash = f"{code}: {'✓✓ επαληθεύτηκε (μωβ)' if res == 'verified' else '✓ ελέγχθηκε (πράσινο)'}"
+            st.session_state.live_list_flash = f"{code}: {'επαληθεύτηκε (μωβ)' if res == 'verified' else 'ελέγχθηκε (πράσινο)'}"
             st.rerun()
         except Exception as e:
             st.error(f"Αποτυχία: {e}")
@@ -2330,11 +2446,11 @@ def _live_detail(warehouse, location, name, can_edit):
 
 
 def users_view():
-    st.subheader("👤 Έγκριση χρηστών εφαρμογής")
+    st.markdown("#### Έγκριση χρηστών εφαρμογής")
     st.caption("Όποιος συνδεθεί στην εφαρμογή με Google χωρίς πρόσβαση εμφανίζεται εδώ. "
                "Η έγκριση γίνεται ΜΙΑ φορά και μένει μόνιμα στη βάση· μετά ο χρήστης "
                "ξανανοίγει την εφαρμογή, μπαίνει με Google και μένει συνδεδεμένος.")
-    if st.button("🔄 Ανανέωση λίστας"):
+    if st.button("Ανανέωση λίστας", icon=":material/refresh:"):
         load_access_state.clear()
         st.rerun()
 
@@ -2349,7 +2465,7 @@ def users_view():
         st.success(flash)
 
     # ---------- ΑΙΤΗΜΑΤΑ ----------
-    st.markdown(f"### 🔔 Αιτήματα πρόσβασης ({len(pending)})")
+    st.markdown(f"##### Αιτήματα πρόσβασης ({len(pending)})")
     if not pending:
         st.info("Δεν υπάρχουν αιτήματα.")
     for p in pending:
@@ -2377,7 +2493,7 @@ def users_view():
             problem = username_problem(name, users, own_key=p["key"]) if name else None
             with c3:
                 st.write("")
-                if st.button("✅ Έγκριση", key=f"ok_{p['key']}", type="primary",
+                if st.button("Έγκριση", icon=":material/how_to_reg:", key=f"ok_{p['key']}", type="primary",
                              use_container_width=True, disabled=(not name) or bool(problem)):
                     try:
                         approve_user(p["email"], name, role)
@@ -2394,7 +2510,7 @@ def users_view():
                     st.caption(f"Θα γραφτεί: users/{p['key']} = {{username: '{name}', role: '{role}'}}")
 
     # ---------- ΕΓΚΕΚΡΙΜΕΝΟΙ ----------
-    st.markdown(f"### ✅ Εγκεκριμένοι ({len(approved)})")
+    st.markdown(f"##### Εγκεκριμένοι ({len(approved)})")
     if approved:
         st.dataframe(pd.DataFrame([{"Όνομα": a["username"], "Ρόλος": a["role"], "Email": a["email"]}
                                    for a in approved]),
@@ -2404,7 +2520,7 @@ def users_view():
             sel = st.selectbox("Χρήστης", list(labels.keys()), key="revoke_sel")
             n_rev = st.session_state.get("revoke_n", 0)
             sure = st.checkbox("Ναι, αφαίρεσε την πρόσβαση αυτού του χρήστη", key=f"revoke_ok_{n_rev}")
-            if st.button("🚫 Αφαίρεση", disabled=not sure):
+            if st.button("Αφαίρεση", icon=":material/person_remove:", disabled=not sure):
                 try:
                     revoke_user(labels[sel])
                     load_access_state.clear()
@@ -2425,7 +2541,9 @@ def _do_export(fn, filename):
         st.info("Δεν βρέθηκαν δεδομένα για εξαγωγή.")
         return
     st.download_button(
-        "⬇️ Κατέβασε το Excel",
+        "Κατέβασε το Excel",
+        icon=":material/download:",
+        type="primary",
         data=data,
         file_name=filename,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2433,8 +2551,46 @@ def _do_export(fn, filename):
     )
 
 
+_CSS = """
+<style>
+/* Χρώματα κειμένου «inherit»: διαβάζεται σωστά σε φωτεινό ΚΑΙ σκούρο θέμα. */
+/* ---- γενικά ---- */
+[data-testid="stMainBlockContainer"] { padding-top: 4.25rem; padding-bottom: 2.5rem; max-width: 1480px; }
+[data-testid="stSidebarContent"] { padding-top: .4rem; }
+footer { visibility: hidden; }
+/* ---- κεφαλίδα ---- */
+.apg-brand { font-size: 1.05rem; font-weight: 700; color: inherit; letter-spacing: .2px; }
+.apg-head { display: flex; align-items: baseline; gap: .75rem; margin: 0 0 .35rem 0; }
+.apg-title { font-size: 1.65rem; font-weight: 650; color: inherit; }
+.apg-kind { font-size: .82rem; color: inherit; opacity: .8; background: rgba(128,128,128,.10);
+            border: 1px solid rgba(128,128,128,.35); border-radius: 999px; padding: 1px 10px; }
+.apg-login-head { text-align: center; margin: 3.5rem 0 1rem 0; }
+.apg-login-head .apg-brand { font-size: 1.6rem; }
+.apg-sub { color: inherit; opacity: .7; font-size: .95rem; margin-top: .2rem; }
+.apg-dlg-title { font-size: 1.35rem; font-weight: 650; margin: 0 0 .2rem 0; }
+/* ---- καρτέλες ---- */
+[data-baseweb="tab-list"] { gap: 1.6rem; border-bottom: 1px solid rgba(128,128,128,.30); }
+[data-baseweb="tab"] p { font-size: .98rem; font-weight: 600; }
+/* ---- μετρητές (κάρτες) ---- */
+[data-testid="stMetric"] { border: 1px solid rgba(128,128,128,.30); border-radius: 8px; padding: 8px 14px; }
+[data-testid="stMetricLabel"] p { font-size: .82rem; opacity: .8; }
+/* ---- υπόμνημα καταστάσεων ---- */
+.apg-legend { display: flex; flex-wrap: wrap; gap: .5rem; margin: .1rem 0 .6rem 0; }
+.apg-pill { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid rgba(128,128,128,.35);
+            border-radius: 999px; padding: 3px 12px; font-size: .88rem; color: inherit; }
+.apg-pill b { font-weight: 650; }
+.apg-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+/* ---- φίλτρα (multiselect): ήπια «ετικέτα» αντί για έντονο μπλε μπλοκ ---- */
+.stMultiSelect [data-baseweb="tag"] { background-color: #E1ECF8 !important; color: #1F4E8C !important;
+                                      border: 1px solid #C5D5EA; }
+.stMultiSelect [data-baseweb="tag"] svg { fill: #1F4E8C; }
+</style>
+"""
+
+
 def main():
-    st.set_page_config(page_title="Απογραφή", page_icon="📦", layout="wide")
+    st.set_page_config(page_title="Απογραφή", page_icon=":material/inventory_2:", layout="wide")
+    st.markdown(_CSS, unsafe_allow_html=True)
     if "role" not in st.session_state:
         login_view()
     else:

@@ -1,0 +1,31 @@
+[theme]
+# Σοβαρή, «επαγγελματική» εμφάνιση: λευκό φόντο, μπλε σκούρο για ενέργειες, γκρι γραμμές.
+base = "light"
+primaryColor = "#1F4E8C"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F5F8"
+textColor = "#1F2933"
+linkColor = "#1F4E8C"
+borderColor = "#D6DCE4"
+showWidgetBorder = true
+baseRadius = "6px"
+buttonRadius = "6px"
+baseFontSize = 15
+headingFontSizes = ["1.75rem", "1.4rem", "1.2rem", "1.08rem", "1rem", "0.95rem"]
+headingFontWeights = [600, 600, 600, 600, 600, 600]
+metricValueFontSize = "1.6rem"
+metricValueFontWeight = 600
+dataframeHeaderBackgroundColor = "#EEF1F5"
+dataframeBorderColor = "#D6DCE4"
+showSidebarBorder = true
+
+[theme.sidebar]
+backgroundColor = "#F6F7F9"
+secondaryBackgroundColor = "#FFFFFF"
+
+[client]
+# Χωρίς «Deploy» και μενού προγραμματιστή.
+toolbarMode = "viewer"
+
+[browser]
+gatherUsageStats = false
