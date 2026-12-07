@@ -327,6 +327,17 @@ def load_diff_rows(warehouse: str, location: str) -> dict:
     return get_db_root().child("diff_index").child(warehouse).child(location).get() or {}
 
 
+def _clear_rows(warehouse: str, location: str = None):
+    """Σβήνει από την κοινή cache ΜΟΝΟ τη λίστα που άλλαξε (όχι όλων των αποθηκών/τοποθεσιών),
+    ώστε μια αλλαγή ενός χρήστη να μη στέλνει όλους τους άλλους να ξαναδιαβάσουν τη βάση."""
+    for loc in ([location] if location else LOCATIONS):
+        try:
+            load_diff_rows.clear(warehouse, loc)
+        except Exception:
+            load_diff_rows.clear()
+            return
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def team_names() -> list:
     """Ονόματα για το «Ποιος είσαι;» — από το /users (εγκεκριμένοι + παλιά ονόματα)."""
@@ -445,7 +456,21 @@ def refresh_index_numbers(warehouse, location, code, product=None):
     """Ενημερώνει ΜΟΝΟ d/m της γραμμής (όχι χρώμα/κατάσταση)."""
     product = product if product is not None else read_product(warehouse, code)
     ti, tm = location_totals(product, location)
-    _row_ref(warehouse, location, code).update({"d": tm - ti, "m": tm})
+
+    # Transaction: ταυτόχρονα γράφουν κι άλλοι (web + Android). Αλλάζουμε ΜΟΝΟ d/m, κρατάμε
+    # ό,τι άλλο έγραψαν (χρώμα, κλείδωμα). Αν η γραμμή σβήστηκε στο μεταξύ (π.χ. νέο index όσο
+    # γινόταν η διόρθωση) και η διαφορά ΔΕΝ είναι 0, ξαναμπαίνει πλήρης, όπως θα την έφτιαχνε το index.
+    def tx(cur):
+        if not isinstance(cur, dict):
+            if tm - ti == 0:
+                raise _TxAbort()
+            desc = product.get("ΠΕΡΙΓΡΑΦΗ")
+            return {"d": tm - ti, "m": tm, "desc": "" if desc is None else str(desc), "s": "open"}
+        new = dict(cur)
+        new.update({"d": tm - ti, "m": tm})
+        return new
+
+    _run_tx(_row_ref(warehouse, location, code), tx)
     return tm - ti, tm
 
 
@@ -535,13 +560,30 @@ def edits_from_editor(records: list) -> list:
 
 def mark_checked_web(warehouse, location, code, name, d, m):
     """Όπως markDiffChecked της εφαρμογής: 1ος έλεγχος -> πράσινο, 2ος -> μωβ."""
-    ref = _row_ref(warehouse, location, code)
-    cur = ref.get() or {}
-    if cur.get("s") == "checked" or cur.get("v") is True:
-        ref.update({"v": True, "vby": name, "vat": now_ms(), "d": d, "m": m, "w": None})
-        return "verified"
-    ref.update({"s": "checked", "by": name, "at": now_ms(), "d": d, "m": m, "w": None})
-    return "checked"
+    # Transaction: αν δύο (web ή Android) πατήσουν ταυτόχρονα, ο 2ος βλέπει το πράσινο του 1ου
+    # και γίνεται μωβ — δεν χάνεται κανένας έλεγχος.
+    result = {}
+
+    def tx(cur):
+        if not isinstance(cur, dict):
+            # Η γραμμή σβήστηκε στο μεταξύ (π.χ. νέο index) -> δεν τη δημιουργούμε από την αρχή.
+            raise _TxAbort("missing")
+        new = dict(cur)
+        new.pop("w", None)
+        new.update({"d": d, "m": m})
+        if cur.get("s") == "checked" or cur.get("v") is True:
+            new.update({"v": True, "vby": name, "vat": now_ms()})
+            result["r"] = "verified"
+        else:
+            new.update({"s": "checked", "by": name, "at": now_ms()})
+            result["r"] = "checked"
+        return new
+
+    wrote, res = _run_tx(_row_ref(warehouse, location, code), tx)
+    if not wrote:
+        raise RuntimeError("Ο κωδικός δεν υπάρχει πια στη λίστα διαφορών (μάλλον ξαναχτίστηκε το index). "
+                           "Κλείσ' τον και δες τη λίστα ξανά.")
+    return result["r"]
 
 
 def _as_dict(v) -> dict:
@@ -1344,13 +1386,22 @@ def app_view():
                 if isinstance(payload, dict):
                     is_backup = "products" in payload and "warehouse" in payload
                     products = payload.get("products") if is_backup else payload
+                    if not is_backup and "products" in payload:
+                        # Π.χ. export από την κονσόλα Firebase: θα γραφόταν ένα επίπεδο πιο μέσα και θα
+                        # χαλούσε την αποθήκη. Δεν το δεχόμαστε.
+                        products = None
                     src_wh = payload.get("warehouse") if is_backup else None
                     has_idx = is_backup and "diff_index" in payload
                     diff_idx = payload.get("diff_index") if has_idx else None
                     n = record_count(warehouse, products) if isinstance(products, dict) else 0
 
                     blocked = False
-                    if src_wh is not None and src_wh != warehouse:
+                    if not is_backup and "products" in payload:
+                        st.error("Το αρχείο έχει μορφή {\"products\": …} χωρίς όνομα αποθήκης — μάλλον export "
+                                 "από την κονσόλα Firebase, όχι backup από εδώ. Η επαναφορά θα χαλούσε την "
+                                 "αποθήκη, γι' αυτό είναι κλειστή.")
+                        blocked = True
+                    elif src_wh is not None and src_wh != warehouse:
                         st.error(f"Αυτό το backup είναι της αποθήκης '{src_wh}', όχι της '{warehouse}'. "
                                  "Διάλεξε τη σωστή αποθήκη αριστερά.")
                         blocked = True
@@ -1406,8 +1457,8 @@ def _close_open_code(warehouse):
             release_web_lock(oc["wh"], oc["loc"], oc["code"], oc["name"])
         except Exception:
             pass
+        _clear_rows(oc["wh"], oc["loc"])
     st.session_state.pop("live_open", None)
-    load_diff_rows.clear()
 
 
 # ============================================================
@@ -1968,7 +2019,7 @@ def live_view(warehouse: str, role: str):
                     with st.spinner("Χτίσιμο…"):
                         n = build_diff_index(warehouse)
                     st.session_state.pop("live_open", None)
-                    load_diff_rows.clear()
+                    _clear_rows(warehouse)
                     st.session_state.build_n = bn + 1          # ξε-τσεκάρει το «Ναι»
                     st.session_state.build_flash = f"Index έτοιμο: {n} διαφορές ({warehouse})"
                     st.rerun()
@@ -2221,7 +2272,7 @@ def _apply_edits(oc, edits, warehouse, location, code, name, known, applied) -> 
     except Exception:
         d_txt = " (η λίστα θα ενημερωθεί σε λίγο)"
     try:
-        load_diff_rows.clear()
+        _clear_rows(warehouse, location)
     except Exception:
         pass
     if partial is None:
@@ -2257,7 +2308,7 @@ def _live_detail(warehouse, location, name, can_edit):
         oc["lock_checked"] = True
         oc["lock_state"], oc["lock_other"] = state, other
         oc["locked"] = state == "locked"
-        load_diff_rows.clear()
+        _clear_rows(warehouse, location)
 
     st.markdown(f"#### Κωδικός {code}")
     if oc.get("lock_state") == "busy":
@@ -2428,10 +2479,11 @@ def _live_detail(warehouse, location, name, can_edit):
             ti, tm = location_totals(product, location)
             res = mark_checked_web(warehouse, location, code, name, tm - ti, tm)
             st.session_state.pop("live_open", None)
-            load_diff_rows.clear()
+            _clear_rows(warehouse, location)
             st.session_state.live_list_flash = f"{code}: {'επαληθεύτηκε (μωβ)' if res == 'verified' else 'ελέγχθηκε (πράσινο)'}"
             st.rerun()
         except Exception as e:
+            _clear_rows(warehouse, location)   # η λίστα να δείξει αμέσως την πραγματική κατάσταση
             st.error(f"Αποτυχία: {e}")
     if reload_:
         oc["ver"] = oc.get("ver", 0) + 1
