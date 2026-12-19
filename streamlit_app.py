@@ -666,6 +666,64 @@ def fmt_num(v) -> str:
 
 
 # ============================================================
+# ΣΧΟΛΙΑ ΜΕΤΡΗΣΕΩΝ — ΜΟΝΟ ΑΝΑΓΝΩΣΗ (στήλη στη λίστα διαφορών και στα exports)
+# Τα σχόλια είναι ήδη μέσα σε κάθε μέτρηση: .../bins/<bin>/μετρήσεις/<key>/σχόλιο
+# (γράφονται από την εφαρμογή και από τις διορθώσεις εδώ). Εδώ ΜΟΝΟ διαβάζονται.
+# ============================================================
+COMMENTS_TTL_SEC = 120
+
+
+def bin_comments(bin_data) -> list:
+    """Τα (μη κενά) σχόλια ενός bin, χρονολογικά: [{user, ts, text}]."""
+    out = []
+    for m in _as_dict(_as_dict(bin_data).get("μετρήσεις")).values():
+        if not isinstance(m, dict):
+            continue
+        text = str(m.get("σχόλιο") or "").strip()
+        if not text or text.lower() in ("nan", "none"):
+            continue
+        out.append({"user": str(m.get("user") or "").strip(),
+                    "ts": str(m.get("timestamp") or "").strip(), "text": text})
+    out.sort(key=lambda c: c["ts"])
+    return out
+
+
+def comment_line(c: dict, with_time: bool = False) -> str:
+    who = c["user"] + (f" ({c['ts']})" if with_time and c["ts"] else "")
+    return f"{who}: {c['text']}" if who else c["text"]
+
+
+def build_comments_index(products) -> dict:
+    """{τοποθεσία: {κωδικός: κείμενο σχολίων}} — μόνο κωδικοί που έχουν σχόλιο.
+    Αν η τοποθεσία έχει πολλά bins, μπαίνει μπροστά το [bin]."""
+    idx = {}
+    for code, p in _as_dict(products).items():
+        for loc_key, loc in _as_dict(_as_dict(p).get("locations")).items():
+            bins = _as_dict(_as_dict(loc).get("bins"))
+            parts = []
+            for bname, b in bins.items():
+                for c in bin_comments(b):
+                    parts.append((f"[{bname}] " if len(bins) > 1 else "") + comment_line(c))
+            if parts:
+                idx.setdefault(str(loc_key), {})[str(code)] = " | ".join(parts)
+    return idx
+
+
+@st.cache_data(ttl=COMMENTS_TTL_SEC, show_spinner=False)
+def load_comments_index(warehouse: str) -> dict:
+    """ΚΟΙΝΗ cache για όλους: για τα σχόλια η αποθήκη διαβάζεται το πολύ μία φορά ανά ~2',
+    όσοι κι αν βλέπουν (και ΜΟΝΟ όσο κάποιος έχει ανοιχτή τη στήλη σχολίων). Καμία εγγραφή."""
+    return build_comments_index(read_warehouse(warehouse))
+
+
+def _clear_comments(warehouse: str):
+    try:
+        load_comments_index.clear(warehouse)
+    except Exception:
+        load_comments_index.clear()
+
+
+# ============================================================
 # CONVERTERS
 # ============================================================
 def convert_bins(df: pd.DataFrame, warehouse: str, user_name: str = "import") -> dict:
@@ -845,6 +903,13 @@ def _idx(ws, name):
     return header.index(name) if name in header else None
 
 
+def _set_width(ws, name, width):
+    """Πλάτος στήλης (αν υπάρχει) — μόνο εμφάνιση στο Excel."""
+    i = _idx(ws, name)
+    if i is not None:
+        ws.column_dimensions[ws.cell(row=1, column=i + 1).column_letter].width = width
+
+
 def _color_detail(ws):
     i_init, i_total = _idx(ws, "ΑΡΧΙΚΟ_ΑΠΟΘΕΜΑ"), _idx(ws, "ΣΥΝΟΛΙΚΗ_ΜΕΤΡΗΣΗ")
     if i_init is None or i_total is None:
@@ -965,6 +1030,7 @@ def _single_sheet(df: pd.DataFrame, sheet_name: str, color_fn=None) -> bytes:
     _style_headers(ws)
     if color_fn:
         color_fn(ws)
+    _set_width(ws, "ΣΧΟΛΙΑ", 60)
     out = io.BytesIO()
     wb.save(out)
     out.seek(0)
@@ -1007,6 +1073,9 @@ def _bins_detail_df(data: dict, only_differences: bool = False) -> pd.DataFrame:
                     "ΡΑΦΙ_ΝΕΟ": ", ".join(new_shelves),
                     "ΑΡΧΙΚΟ_ΑΠΟΘΕΜΑ": initial_qty,
                     "ΣΥΝΟΛΙΚΗ_ΜΕΤΡΗΣΗ": total_qty,
+                    # Όλα τα σχόλια του bin σε ΜΙΑ στήλη (φιλτράρεται στο Excel). Οι στήλες
+                    # ΜΕΤΡΗΣΗ_1, 2… μένουν ακριβώς όπως πριν.
+                    "ΣΧΟΛΙΑ": " | ".join(comment_line(c, with_time=True) for c in bin_comments(bin_data)),
                 }
                 for i, (_, m) in enumerate((bin_data.get("μετρήσεις") or {}).items(), start=1):
                     if isinstance(m, dict):
@@ -1046,6 +1115,17 @@ def export_bins_full(warehouse: str) -> bytes:
     )
     summary["ΔΙΑΦΟΡΑ"] = summary["ΣΥΝΟΛΙΚΗ_ΜΕΤΡΗΣΗ"] - summary["ΑΡΧΙΚΟ_ΑΠΟΘΕΜΑ"]
 
+    # Στήλη ΣΧΟΛΙΑ στο τέλος των φύλλων «Ανά Τοποθεσία» και «Σύνοψη» (τα νούμερα δεν αλλάζουν).
+    loc_com, code_com = {}, {}
+    for r in detail.to_dict("records"):
+        if not r.get("ΣΧΟΛΙΑ"):
+            continue
+        loc_com.setdefault((r["ΚΩΔΙΚΟΣ"], r["ΑΠΟΘΗΚΗ"]), []).append(f"[{r['BIN']}] {r['ΣΧΟΛΙΑ']}")
+        code_com.setdefault(r["ΚΩΔΙΚΟΣ"], []).append(f"[{r['ΑΠΟΘΗΚΗ']}/{r['BIN']}] {r['ΣΧΟΛΙΑ']}")
+    by_loc["ΣΧΟΛΙΑ"] = [" || ".join(loc_com.get((c, l), []))
+                        for c, l in zip(by_loc["ΚΩΔΙΚΟΣ"], by_loc["ΑΠΟΘΗΚΗ"])]
+    summary["ΣΧΟΛΙΑ"] = [" || ".join(code_com.get(c, [])) for c in summary["ΚΩΔΙΚΟΣ"]]
+
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         detail.to_excel(writer, sheet_name="Αναλυτικά", index=False)
@@ -1057,6 +1137,8 @@ def export_bins_full(warehouse: str) -> bytes:
     _style_headers(wb["Αναλυτικά"]); _color_detail(wb["Αναλυτικά"])
     _style_headers(wb["Ανά Τοποθεσία"]); _color_diff_cell(wb["Ανά Τοποθεσία"])
     _style_headers(wb["Σύνοψη"]); _highlight_diff_rows(wb["Σύνοψη"])
+    for ws in wb.worksheets:
+        _set_width(ws, "ΣΧΟΛΙΑ", 60)
     out = io.BytesIO()
     wb.save(out)
     out.seek(0)
@@ -2077,18 +2159,8 @@ def _live_list(warehouse, location, name):
     except Exception:
         pass
 
-    data = []
-    for code, r in rows.items():
-        if not isinstance(r, dict):
-            continue
-        s = row_status(r)
-        who = r.get("vby") if s == "verified" else r.get("by") if s in ("checked", "checking") else ""
-        data.append({"ΚΩΔΙΚΟΣ": code, "ΠΕΡΙΓΡΑΦΗ": r.get("desc", ""),
-                     "ΔΙΑΦΟΡΑ": float(r.get("d") or 0), "ΜΕΤΡΗΣΗ": float(r.get("m") or 0),
-                     "ΚΑΤΑΣΤΑΣΗ": STATUS_LABEL[s] + (f" · {who}" if who else ""), "_s": s})
-    data.sort(key=lambda x: x["ΚΩΔΙΚΟΣ"])
-
-    counts = {k: sum(1 for x in data if x["_s"] == k) for k in STATUS_COLORS}
+    counts = {k: sum(1 for r in rows.values() if isinstance(r, dict) and row_status(r) == k)
+              for k in STATUS_COLORS}
     _legend([("Ανοιχτά", counts["open"], STATUS_DOT["open"]),
              ("Σε έλεγχο", counts["checking"], STATUS_DOT["checking"]),
              ("Ελέγχθηκαν", counts["checked"], STATUS_DOT["checked"]),
@@ -2098,18 +2170,54 @@ def _live_list(warehouse, location, name):
         flt = st.radio("Φίλτρο", list(FILTERS), horizontal=True, key="live_filter",
                        label_visibility="collapsed")
     with f2:
-        q = st.text_input("Αναζήτηση κωδικού/περιγραφής", key="live_q", label_visibility="collapsed",
-                          placeholder="Αναζήτηση κωδικού ή περιγραφής…").strip().lower()
+        q = st.text_input("Αναζήτηση κωδικού/περιγραφής/σχολίου", key="live_q", label_visibility="collapsed",
+                          placeholder="Αναζήτηση κωδικού, περιγραφής ή σχολίου…").strip().lower()
+
+    # Σχόλια (ΜΟΝΟ ανάγνωση): από τις μετρήσεις των bins της τοποθεσίας.
+    g1, g2, _g3 = st.columns([1.3, 1.3, 3])
+    with g2:
+        show_com = st.toggle("Στήλη σχολίων", value=True, key="live_show_com",
+                             help="Δείχνει τα σχόλια των μετρήσεων κάθε κωδικού (εφαρμογή + διορθώσεις από "
+                                  f"εδώ). Ενημέρωση κάθε ~{COMMENTS_TTL_SEC // 60}'.")
+    com_idx, com_err = {}, None
+    if show_com:
+        try:
+            com_idx = _as_dict(_as_dict(load_comments_index(warehouse)).get(location))
+        except Exception as e:
+            com_err = str(e)
+    n_com = sum(1 for code, r in rows.items() if isinstance(r, dict) and com_idx.get(str(code)))
+    with g1:
+        only_com = st.checkbox(f"Μόνο με σχόλιο ({n_com})", key="live_only_com", disabled=not show_com)
+    only_com = only_com and show_com
+
+    data = []
+    for code, r in rows.items():
+        if not isinstance(r, dict):
+            continue
+        s = row_status(r)
+        who = r.get("vby") if s == "verified" else r.get("by") if s in ("checked", "checking") else ""
+        data.append({"ΚΩΔΙΚΟΣ": code, "ΠΕΡΙΓΡΑΦΗ": r.get("desc", ""),
+                     "ΔΙΑΦΟΡΑ": float(r.get("d") or 0), "ΜΕΤΡΗΣΗ": float(r.get("m") or 0),
+                     "ΚΑΤΑΣΤΑΣΗ": STATUS_LABEL[s] + (f" · {who}" if who else ""),
+                     "ΣΧΟΛΙΑ": com_idx.get(str(code), ""), "_s": s})
+    data.sort(key=lambda x: x["ΚΩΔΙΚΟΣ"])
+
     shown = [x for x in data if (FILTERS[flt] is None or x["_s"] in FILTERS[flt])
-             and (not q or q in x["ΚΩΔΙΚΟΣ"].lower() or q in str(x["ΠΕΡΙΓΡΑΦΗ"]).lower())]
+             and (not only_com or x["ΣΧΟΛΙΑ"])
+             and (not q or q in x["ΚΩΔΙΚΟΣ"].lower() or q in str(x["ΠΕΡΙΓΡΑΦΗ"]).lower()
+                  or q in x["ΣΧΟΛΙΑ"].lower())]
     st.caption(f"Διαφορές: **{len(shown)}** / {len(data)} · ενημέρωση κάθε ~{LIVE_REFRESH_SEC}'' "
-               f"(τελευταία {now_local().strftime('%H:%M:%S')}) · κλικ σε μια γραμμή για να ανοίξει ο κωδικός")
+               f"(τελευταία {now_local().strftime('%H:%M:%S')}) · κλικ σε μια γραμμή για να ανοίξει ο κωδικός"
+               + (f" · σχόλια: ενημέρωση κάθε ~{COMMENTS_TTL_SEC // 60}'" if show_com else ""))
+    if com_err:
+        st.caption(f"Τα σχόλια δεν φορτώθηκαν αυτή τη φορά ({com_err}) — νέα προσπάθεια σε λίγο.")
     if not data:
         st.info("Δεν υπάρχει index διαφορών για αυτή την τοποθεσία. Ο admin το χτίζει από την εφαρμογή "
                 "ή από εδώ («Χτίσιμο index»).")
         return
 
-    df = pd.DataFrame(shown or [], columns=["ΚΩΔΙΚΟΣ", "ΠΕΡΙΓΡΑΦΗ", "ΔΙΑΦΟΡΑ", "ΜΕΤΡΗΣΗ", "ΚΑΤΑΣΤΑΣΗ", "_s"])
+    df = pd.DataFrame(shown or [], columns=["ΚΩΔΙΚΟΣ", "ΠΕΡΙΓΡΑΦΗ", "ΔΙΑΦΟΡΑ", "ΜΕΤΡΗΣΗ", "ΚΑΤΑΣΤΑΣΗ"]
+                      + (["ΣΧΟΛΙΑ"] if show_com else []) + ["_s"])
     colors = df["_s"].map(STATUS_COLORS).tolist()
     styled = (df.drop(columns=["_s"]).style
               .apply(lambda col: [f"background-color: {c}; color: #1F2933" for c in colors], axis=0)
@@ -2125,7 +2233,8 @@ def _live_list(warehouse, location, name):
     st.dataframe(styled, hide_index=True, use_container_width=True, height=_tbl_height(len(shown)),
                  key=tbl_key, on_select="rerun", selection_mode="single-cell",
                  column_config={"ΔΙΑΦΟΡΑ": st.column_config.Column(width="small"),
-                                "ΜΕΤΡΗΣΗ": st.column_config.Column(width="small")})
+                                "ΜΕΤΡΗΣΗ": st.column_config.Column(width="small"),
+                                "ΣΧΟΛΙΑ": st.column_config.Column(width="large")})
 
     opts = [x["ΚΩΔΙΚΟΣ"] for x in shown]
     labels = {x["ΚΩΔΙΚΟΣ"]: f"{x['ΚΩΔΙΚΟΣ']} — {x['ΠΕΡΙΓΡΑΦΗ']}" for x in shown}
@@ -2275,6 +2384,11 @@ def _apply_edits(oc, edits, warehouse, location, code, name, known, applied) -> 
         _clear_rows(warehouse, location)
     except Exception:
         pass
+    if any(e["comment"] for e in edits if e["bin"] in saved_bins):
+        try:
+            _clear_comments(warehouse)   # να φανεί αμέσως το νέο σχόλιο στη στήλη ΣΧΟΛΙΑ
+        except Exception:
+            pass
     if partial is None:
         st.session_state["live_flash"] = f"Αποθηκεύτηκε ({_fmt_done(done)}).{d_txt}"
     else:
