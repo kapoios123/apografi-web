@@ -693,26 +693,67 @@ def comment_line(c: dict, with_time: bool = False) -> str:
     return f"{who}: {c['text']}" if who else c["text"]
 
 
+# Κατάσταση μέτρησης: το import γράφει σε κάθε bin ΜΙΑ «μέτρηση» με κλειδί "import" και
+# user "IMPORT" (ποσότητα 0). Κάθε ΑΛΛΗ μέτρηση (εφαρμογή ή διόρθωση από εδώ) σημαίνει ότι
+# το bin το άγγιξε άνθρωπος. Μόνο ανάγνωση — τίποτα δεν γράφεται.
+IMPORT_UID = "import"
+COUNT_YES, COUNT_NO = "Μετρήθηκε", "Δεν μετρήθηκε"
+
+
+def _is_import_measurement(key, m: dict) -> bool:
+    return str(key) == IMPORT_UID or str(m.get("user") or "").strip().upper() == IMPORT_UID.upper()
+
+
+def bin_counters(bin_data) -> list:
+    """Ποιοι μέτρησαν το bin (εκτός import), χωρίς διπλά, χρονολογικά."""
+    ms = [(str(m.get("timestamp") or ""), str(m.get("user") or "").strip())
+          for k, m in _as_dict(_as_dict(bin_data).get("μετρήσεις")).items()
+          if isinstance(m, dict) and not _is_import_measurement(k, m)]
+    out = []
+    for _, u in sorted(ms):
+        u = u or "?"
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def bin_was_counted(bin_data) -> bool:
+    return any(isinstance(m, dict) and not _is_import_measurement(k, m)
+               for k, m in _as_dict(_as_dict(bin_data).get("μετρήσεις")).items())
+
+
+def count_label(n_counted: int, n_bins: int) -> str:
+    """«Μετρήθηκε» / «Δεν μετρήθηκε» / «Μερικώς (1/3 bins)» για ομάδα bins."""
+    if n_counted <= 0:
+        return COUNT_NO
+    if n_counted >= n_bins:
+        return COUNT_YES
+    return f"Μερικώς ({n_counted}/{n_bins} bins)"
+
+
 def build_comments_index(products) -> dict:
-    """{τοποθεσία: {κωδικός: κείμενο σχολίων}} — μόνο κωδικοί που έχουν σχόλιο.
-    Αν η τοποθεσία έχει πολλά bins, μπαίνει μπροστά το [bin]."""
+    """{τοποθεσία: {κωδικός: {"com": κείμενο σχολίων, "cnt": κατάσταση μέτρησης}}}.
+    Αν η τοποθεσία έχει πολλά bins, στα σχόλια μπαίνει μπροστά το [bin]."""
     idx = {}
     for code, p in _as_dict(products).items():
         for loc_key, loc in _as_dict(_as_dict(p).get("locations")).items():
             bins = _as_dict(_as_dict(loc).get("bins"))
             parts = []
+            n_cnt = 0
             for bname, b in bins.items():
                 for c in bin_comments(b):
                     parts.append((f"[{bname}] " if len(bins) > 1 else "") + comment_line(c))
-            if parts:
-                idx.setdefault(str(loc_key), {})[str(code)] = " | ".join(parts)
+                n_cnt += bin_was_counted(b)
+            idx.setdefault(str(loc_key), {})[str(code)] = {
+                "com": " | ".join(parts), "cnt": count_label(n_cnt, len(bins))}
     return idx
 
 
 @st.cache_data(ttl=COMMENTS_TTL_SEC, show_spinner=False)
 def load_comments_index(warehouse: str) -> dict:
-    """ΚΟΙΝΗ cache για όλους: για τα σχόλια η αποθήκη διαβάζεται το πολύ μία φορά ανά ~2',
-    όσοι κι αν βλέπουν (και ΜΟΝΟ όσο κάποιος έχει ανοιχτή τη στήλη σχολίων). Καμία εγγραφή."""
+    """ΚΟΙΝΗ cache για όλους: για σχόλια/κατάσταση μέτρησης η αποθήκη διαβάζεται το πολύ μία
+    φορά ανά ~2', όσοι κι αν βλέπουν (και ΜΟΝΟ όσο κάποιος έχει ανοιχτή μία από τις δύο
+    στήλες). Καμία εγγραφή."""
     return build_comments_index(read_warehouse(warehouse))
 
 
@@ -921,6 +962,18 @@ def _color_detail(ws):
         except (ValueError, TypeError):
             continue
         r[i_total].fill = BLUE if tv == iv else (GREEN if tv > iv else RED)
+    _color_count(ws)
+
+
+def _color_count(ws):
+    """Κίτρινο στο «Δεν μετρήθηκε» / «Μερικώς» της στήλης ΚΑΤΑΜΕΤΡΗΣΗ."""
+    i = _idx(ws, "ΚΑΤΑΜΕΤΡΗΣΗ")
+    if i is None:
+        return
+    for r in ws.iter_rows(min_row=2):
+        v = str(r[i].value or "")
+        if v == COUNT_NO or v.startswith("Μερικώς"):
+            r[i].fill = YELLOW
 
 
 def _color_diff_cell(ws):
@@ -1073,6 +1126,9 @@ def _bins_detail_df(data: dict, only_differences: bool = False) -> pd.DataFrame:
                     "ΡΑΦΙ_ΝΕΟ": ", ".join(new_shelves),
                     "ΑΡΧΙΚΟ_ΑΠΟΘΕΜΑ": initial_qty,
                     "ΣΥΝΟΛΙΚΗ_ΜΕΤΡΗΣΗ": total_qty,
+                    # Αν το μέτρησε κάποιος (πέρα από το import) και ποιοι.
+                    "ΚΑΤΑΜΕΤΡΗΣΗ": (f"{COUNT_YES} ({', '.join(bin_counters(bin_data))})"
+                                    if bin_was_counted(bin_data) else COUNT_NO),
                     # Όλα τα σχόλια του bin σε ΜΙΑ στήλη (φιλτράρεται στο Excel). Οι στήλες
                     # ΜΕΤΡΗΣΗ_1, 2… μένουν ακριβώς όπως πριν.
                     "ΣΧΟΛΙΑ": " | ".join(comment_line(c, with_time=True) for c in bin_comments(bin_data)),
@@ -1122,6 +1178,14 @@ def export_bins_full(warehouse: str) -> bytes:
             continue
         loc_com.setdefault((r["ΚΩΔΙΚΟΣ"], r["ΑΠΟΘΗΚΗ"]), []).append(f"[{r['BIN']}] {r['ΣΧΟΛΙΑ']}")
         code_com.setdefault(r["ΚΩΔΙΚΟΣ"], []).append(f"[{r['ΑΠΟΘΗΚΗ']}/{r['BIN']}] {r['ΣΧΟΛΙΑ']}")
+    # Στήλη ΚΑΤΑΜΕΤΡΗΣΗ: πόσα από τα bins μετρήθηκαν (πέρα από το import).
+    counted = ~detail["ΚΑΤΑΜΕΤΡΗΣΗ"].eq(COUNT_NO)
+    loc_cnt = counted.groupby([detail["ΚΩΔΙΚΟΣ"], detail["ΑΠΟΘΗΚΗ"]]).agg(["sum", "size"])
+    by_loc["ΚΑΤΑΜΕΤΡΗΣΗ"] = [count_label(int(loc_cnt.loc[(c, l), "sum"]), int(loc_cnt.loc[(c, l), "size"]))
+                             for c, l in zip(by_loc["ΚΩΔΙΚΟΣ"], by_loc["ΑΠΟΘΗΚΗ"])]
+    src_cnt = counted[src.index].groupby(src["ΚΩΔΙΚΟΣ"]).agg(["sum", "size"])
+    summary["ΚΑΤΑΜΕΤΡΗΣΗ"] = [count_label(int(src_cnt.loc[c, "sum"]), int(src_cnt.loc[c, "size"]))
+                              for c in summary["ΚΩΔΙΚΟΣ"]]
     by_loc["ΣΧΟΛΙΑ"] = [" || ".join(loc_com.get((c, l), []))
                         for c, l in zip(by_loc["ΚΩΔΙΚΟΣ"], by_loc["ΑΠΟΘΗΚΗ"])]
     summary["ΣΧΟΛΙΑ"] = [" || ".join(code_com.get(c, [])) for c in summary["ΚΩΔΙΚΟΣ"]]
@@ -1139,6 +1203,8 @@ def export_bins_full(warehouse: str) -> bytes:
     _style_headers(wb["Σύνοψη"]); _highlight_diff_rows(wb["Σύνοψη"])
     for ws in wb.worksheets:
         _set_width(ws, "ΣΧΟΛΙΑ", 60)
+        _set_width(ws, "ΚΑΤΑΜΕΤΡΗΣΗ", 24)
+        _color_count(ws)
     out = io.BytesIO()
     wb.save(out)
     out.seek(0)
@@ -2174,21 +2240,33 @@ def _live_list(warehouse, location, name):
                           placeholder="Αναζήτηση κωδικού, περιγραφής ή σχολίου…").strip().lower()
 
     # Σχόλια (ΜΟΝΟ ανάγνωση): από τις μετρήσεις των bins της τοποθεσίας.
-    g1, g2, _g3 = st.columns([1.3, 1.3, 3])
+    g1, g2, g3, g4 = st.columns([1.3, 1.3, 1.5, 1.5])
+    with g4:
+        show_cnt = st.toggle("Στήλη μέτρησης", value=True, key="live_show_cnt",
+                             help="Δείχνει αν ο κωδικός μετρήθηκε από κάποιον (πέρα από το import). "
+                                  f"Ενημέρωση κάθε ~{COMMENTS_TTL_SEC // 60}'.")
     with g2:
         show_com = st.toggle("Στήλη σχολίων", value=True, key="live_show_com",
                              help="Δείχνει τα σχόλια των μετρήσεων κάθε κωδικού (εφαρμογή + διορθώσεις από "
                                   f"εδώ). Ενημέρωση κάθε ~{COMMENTS_TTL_SEC // 60}'.")
     com_idx, com_err = {}, None
-    if show_com:
+    if show_com or show_cnt:
         try:
             com_idx = _as_dict(_as_dict(load_comments_index(warehouse)).get(location))
         except Exception as e:
             com_err = str(e)
-    n_com = sum(1 for code, r in rows.items() if isinstance(r, dict) and com_idx.get(str(code)))
+    def _info(code):
+        return _as_dict(com_idx.get(str(code)))
+
+    n_com = sum(1 for code, r in rows.items() if isinstance(r, dict) and _info(code).get("com"))
     with g1:
         only_com = st.checkbox(f"Μόνο με σχόλιο ({n_com})", key="live_only_com", disabled=not show_com)
     only_com = only_com and show_com
+    n_nocnt = sum(1 for code, r in rows.items() if isinstance(r, dict) and _info(code).get("cnt") == COUNT_NO)
+    with g3:
+        only_nocnt = st.checkbox(f"Μόνο αμέτρητα ({n_nocnt})", key="live_only_nocnt", disabled=not show_cnt,
+                                 help="Κωδικοί που δεν τους έχει μετρήσει κανείς — μόνο το import.")
+    only_nocnt = only_nocnt and show_cnt
 
     data = []
     for code, r in rows.items():
@@ -2199,30 +2277,36 @@ def _live_list(warehouse, location, name):
         data.append({"ΚΩΔΙΚΟΣ": code, "ΠΕΡΙΓΡΑΦΗ": r.get("desc", ""),
                      "ΔΙΑΦΟΡΑ": float(r.get("d") or 0), "ΜΕΤΡΗΣΗ": float(r.get("m") or 0),
                      "ΚΑΤΑΣΤΑΣΗ": STATUS_LABEL[s] + (f" · {who}" if who else ""),
-                     "ΣΧΟΛΙΑ": com_idx.get(str(code), ""), "_s": s})
+                     "ΜΕΤΡΗΘΗΚΕ;": _info(code).get("cnt", ""),
+                     "ΣΧΟΛΙΑ": _info(code).get("com", ""), "_s": s})
     data.sort(key=lambda x: x["ΚΩΔΙΚΟΣ"])
 
     shown = [x for x in data if (FILTERS[flt] is None or x["_s"] in FILTERS[flt])
              and (not only_com or x["ΣΧΟΛΙΑ"])
+             and (not only_nocnt or x["ΜΕΤΡΗΘΗΚΕ;"] == COUNT_NO)
              and (not q or q in x["ΚΩΔΙΚΟΣ"].lower() or q in str(x["ΠΕΡΙΓΡΑΦΗ"]).lower()
                   or q in x["ΣΧΟΛΙΑ"].lower())]
     st.caption(f"Διαφορές: **{len(shown)}** / {len(data)} · ενημέρωση κάθε ~{LIVE_REFRESH_SEC}'' "
                f"(τελευταία {now_local().strftime('%H:%M:%S')}) · κλικ σε μια γραμμή για να ανοίξει ο κωδικός"
-               + (f" · σχόλια: ενημέρωση κάθε ~{COMMENTS_TTL_SEC // 60}'" if show_com else ""))
+               + (f" · σχόλια/μέτρηση: ενημέρωση κάθε ~{COMMENTS_TTL_SEC // 60}'"
+                  if show_com or show_cnt else ""))
     if com_err:
-        st.caption(f"Τα σχόλια δεν φορτώθηκαν αυτή τη φορά ({com_err}) — νέα προσπάθεια σε λίγο.")
+        st.caption(f"Τα σχόλια/η κατάσταση μέτρησης δεν φορτώθηκαν αυτή τη φορά ({com_err}) — νέα προσπάθεια σε λίγο.")
     if not data:
         st.info("Δεν υπάρχει index διαφορών για αυτή την τοποθεσία. Ο admin το χτίζει από την εφαρμογή "
                 "ή από εδώ («Χτίσιμο index»).")
         return
 
     df = pd.DataFrame(shown or [], columns=["ΚΩΔΙΚΟΣ", "ΠΕΡΙΓΡΑΦΗ", "ΔΙΑΦΟΡΑ", "ΜΕΤΡΗΣΗ", "ΚΑΤΑΣΤΑΣΗ"]
+                      + (["ΜΕΤΡΗΘΗΚΕ;"] if show_cnt else [])
                       + (["ΣΧΟΛΙΑ"] if show_com else []) + ["_s"])
     colors = df["_s"].map(STATUS_COLORS).tolist()
     styled = (df.drop(columns=["_s"]).style
               .apply(lambda col: [f"background-color: {c}; color: #1F2933" for c in colors], axis=0)
               .map(lambda v: "color: #B42318; font-weight: 600" if isinstance(v, (int, float)) and v < 0 else "",
                    subset=["ΔΙΑΦΟΡΑ"])
+              .map(lambda v: "color: #B54708; font-weight: 600" if v == COUNT_NO else "",
+                   subset=(["ΜΕΤΡΗΘΗΚΕ;"] if show_cnt else []))
               .format({"ΔΙΑΦΟΡΑ": fmt_view, "ΜΕΤΡΗΣΗ": fmt_view}))
     # Κλικ σε γραμμή -> ανοίγει ο κωδικός. Ο κωδικός βρίσκεται από τη λίστα που ΕΙΔΕ ο χρήστης
     # (αποθηκευμένη στο προηγούμενο σχέδιο), όχι από τη φρέσκια, ώστε να μην ανοίξει λάθος κωδικός
